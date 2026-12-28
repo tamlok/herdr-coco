@@ -1,0 +1,14 @@
+{
+  "place": "right",
+  "size": 320,
+  "title": "Coco",
+  "palette": [
+    {
+      "title": "Open Coco",
+      "command": "mod.open",
+      "args": {
+        "name": "coco"
+      }
+    }
+  ]
+}

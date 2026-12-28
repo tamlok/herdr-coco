@@ -1,0 +1,17 @@
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Node & logs
+node_modules/
+*.log
+
+# Herdr runtime / generated files
+herdr-shot*.png
+mods/*/gpui-kit.d.ts
+mods/*/herdr.d.ts
+mods/*/jsconfig.json
