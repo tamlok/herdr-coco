@@ -3,9 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_PANELS } from "../mods/coco-panel/panels.js";
 
 export function resolveHerdrHome(env = process.env, homeDir = os.homedir()) {
   return env.HERDR_APP_HOME || path.join(homeDir, ".config", "herdr-app");
+}
+
+function replaceRequired(source, pattern, replacement, label) {
+  if (!pattern.test(source)) {
+    throw new Error(`Could not locate ${label} in sheet-tabs/main.js`);
+  }
+  return source.replace(pattern, replacement);
 }
 
 export function patchSheetTabsSource(source) {
@@ -13,52 +21,93 @@ export function patchSheetTabsSource(source) {
     .replaceAll("mods/sheet-tabs/", "mods/coco-tabs/")
     .replaceAll('mod: "sheet-tabs"', 'mod: "coco-tabs"');
 
-  const enabledPattern = /const enabled = shared\("workspace\.panels"\) \?\? \["files", "changes"\];/;
-  if (!enabledPattern.test(out)) {
-    throw new Error("Could not locate workspace.panels line in sheet-tabs/main.js");
-  }
-  out = out.replace(
-    enabledPattern,
-    'const basePanels = shared("workspace.panels") ?? ["files", "changes"];\n    const enabled = basePanels.includes("coco") ? basePanels : [...basePanels, "coco"];'
+  out = replaceRequired(
+    out,
+    /function savedPanels\(\) \{/,
+    `function savedLastPanels() {
+  try {
+    const panels = JSON.parse(localStorage.getItem("panel-last") ?? "{}");
+    if (panels && typeof panels === "object" && !Array.isArray(panels)) return panels;
+  } catch {}
+  return {};
+}
+
+function savedPanels() {`,
+    "savedPanels helper"
   );
 
-  const panelWidthsPattern =
-    /const panelWidths = \(enabled\.includes\("files"\) \? 64 : 0\) \+ \(enabled\.includes\("changes"\) \? 86 : 0\);/;
-  if (panelWidthsPattern.test(out)) {
-    out = out.replace(
-      panelWidthsPattern,
-      'const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("coco") ? 64 : 0);'
-    );
-  }
+  out = replaceRequired(
+    out,
+    /if \(checking\(\) \|\| panels\[space\] === value\) return;\s*\r?\n\s*localStorage\.setItem\("panels", JSON\.stringify\(\{ \.\.\.panels, \[space\]: value \}\)\);/,
+    `if (checking()) return;
+    if (typeof value === "string" && value) {
+      const last = savedLastPanels();
+      if (last[space] !== value) localStorage.setItem("panel-last", JSON.stringify({ ...last, [space]: value }));
+    }
+    if (panels[space] === value) return;
+    localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));`,
+    "savePanel persistence"
+  );
+  out = replaceRequired(
+    out,
+    /const enabled = shared\("workspace\.panels"\) \?\? \["files", "changes"\];/,
+    'const stackPanelIds = (findNode(root, "panel-body")?.children ?? []).map(c => c.id).filter(Boolean);\n    const enabled = stackPanelIds.length > 0 ? stackPanelIds : ["files", "changes", "coco"];',
+    "workspace.panels declaration"
+  );
 
-  const iconWidthsPattern =
-    /const iconWidths = enabled\.filter\(panel => panel === "files" \|\| panel === "changes"\)\.length \* 32;/;
-  if (iconWidthsPattern.test(out)) {
-    out = out.replace(
-      iconWidthsPattern,
-      'const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes" || panel === "coco").length * 32;'
-    );
-  }
+  out = replaceRequired(
+    out,
+    /const panelWidths = \(enabled\.includes\("files"\) \? 64 : 0\) \+ \(enabled\.includes\("changes"\) \? 86 : 0\);/,
+    "const panelWidths = 32;",
+    "panelWidths calculation"
+  );
 
-  const changesBtnPattern =
-    /\.when\(panelIcons && enabled\.includes\("changes"\), el => el\.child\(panelButton\("changes", "Changes", "mods\/changes\/changes\.svg"\)\)\)/;
-  if (!changesBtnPattern.test(out)) {
-    throw new Error("Could not locate changes panel button in sheet-tabs/main.js");
-  }
+  out = replaceRequired(
+    out,
+    /const iconWidths = enabled\.filter\(panel => panel === "files" \|\| panel === "changes"\)\.length \* 32;/,
+    "const iconWidths = 32;",
+    "iconWidths calculation"
+  );
 
-  const cocoBtnCode = [
-    '.when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))',
-    '        .when(panelIcons && enabled.includes("coco"), el => el.child(panelButton("coco", "Coco", "mods/coco/icon.svg")))'
+  out = replaceRequired(
+    out,
+    /const panelIcons = panelLabels \|\| tabRoom >= 110 \+ iconWidths;/,
+    "const panelIcons = enabled.length > 0;",
+    "panelIcons visibility threshold"
+  );
+
+  const toggleButtonCode = [
+    ".when(enabled.length > 0, el => {",
+    "          const panelOpen = Boolean(panel && !panel.hidden);",
+    "          const lastForSpace = space ? savedLastPanels()[space.id] : null;",
+    "          const nextPanel =",
+    "            (lastForSpace && enabled.includes(lastForSpace) ? lastForSpace : null) ??",
+    "            (body?.active && enabled.includes(body.active) ? body.active : null) ??",
+    "            enabled[0];",
+    '          return el.child(div().id("panel-toggle").size(28).flex_none().flex().items_center().justify_center().rounded(7)',
+    '            .accessibility_label("Toggle side panel").tooltip("Toggle side panel")',
+    "            .when(panelOpen, b => b.bg(t.selected)).text_color(panelOpen ? t.foreground : t.muted)",
+    '            .hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)',
+    "            .on_click((_e, cx) => this.choosePanel(space, panelOpen ? null : nextPanel, cx))",
+    '            .child(svg("mods/coco-panel/panel.svg").size(15)));',
+    "        })"
   ].join("\n");
 
-  out = out.replace(changesBtnPattern, cocoBtnCode);
+  out = replaceRequired(
+    out,
+    /\.when\(panelIcons && enabled\.includes\("files"\), el => el\.child\(panelButton\("files", "Files", "mods\/files\/file\.svg"\)\)\)\s*\r?\n\s*\.when\(panelIcons && enabled\.includes\("changes"\), el => el\.child\(panelButton\("changes", "Changes", "mods\/changes\/changes\.svg"\)\)\)/,
+    toggleButtonCode,
+    "Files and Changes top-right panel buttons"
+  );
+
   return out;
 }
 
 export function patchMainLayout(layoutObj) {
   const cloned = structuredClone(layoutObj);
   let tabsUpdated = false;
-  let panelUpdated = false;
+  let panelNode = null;
+  let panelBodyNode = null;
 
   const visit = (node) => {
     if (!node || typeof node !== "object") return;
@@ -66,21 +115,11 @@ export function patchMainLayout(layoutObj) {
       node.content.mod = "coco-tabs";
       tabsUpdated = true;
     }
+    if (node.id === "panel" && Array.isArray(node.children)) {
+      panelNode = node;
+    }
     if (node.id === "panel-body" && Array.isArray(node.children)) {
-      const hasCoco = node.children.some((child) => child?.id === "coco");
-      if (!hasCoco) {
-        node.children.push({
-          id: "coco",
-          type: "block",
-          content: {
-            mod: "coco",
-            props: {
-              bare: true
-            }
-          }
-        });
-      }
-      panelUpdated = true;
+      panelBodyNode = node;
     }
     if (Array.isArray(node.children)) {
       for (const child of node.children) visit(child);
@@ -89,7 +128,47 @@ export function patchMainLayout(layoutObj) {
 
   visit(cloned);
   if (!tabsUpdated) throw new Error('Could not find "tabs" node in main layout');
-  if (!panelUpdated) throw new Error('Could not find "panel-body" node in main layout');
+  if (!panelNode || panelNode.type !== "column") {
+    throw new Error('Could not find "panel" column node in main layout');
+  }
+  if (!panelBodyNode || panelBodyNode.type !== "stack" || !panelNode.children.includes(panelBodyNode)) {
+    throw new Error('Could not find "panel-body" stack inside "panel" column');
+  }
+
+  if (!panelBodyNode.children.some((child) => child?.id === "coco")) {
+    panelBodyNode.children.push({
+      id: "coco",
+      type: "block",
+      content: {
+        mod: "coco",
+        props: {
+          bare: true
+        }
+      }
+    });
+  }
+
+  const panelTabsBlock = {
+    id: "panel-tabs",
+    type: "block",
+    size: { px: 36 },
+    content: {
+      mod: "coco-panel",
+      props: {
+        stack: "panel-body",
+        bare: true,
+        panels: DEFAULT_PANELS.map((p) => ({ ...p }))
+      }
+    }
+  };
+
+  const existingTabsIdx = panelNode.children.findIndex((child) => child?.id === "panel-tabs");
+  if (existingTabsIdx === -1) {
+    panelNode.children.unshift(panelTabsBlock);
+  } else {
+    panelNode.children[existingTabsIdx] = panelTabsBlock;
+  }
+
   return cloned;
 }
 
@@ -113,6 +192,8 @@ export async function deploy({ repoRoot, herdrHome, activate = true } = {}) {
 
   const cocoSrc = path.join(root, "mods", "coco");
   const cocoDest = path.join(targetHome, "mods", "coco");
+  const panelSrc = path.join(root, "mods", "coco-panel");
+  const panelDest = path.join(targetHome, "mods", "coco-panel");
   const sheetTabsSrc = path.join(targetHome, "mods", "sheet-tabs");
   const cocoTabsDest = path.join(targetHome, "mods", "coco-tabs");
   const mainLayoutPath = path.join(targetHome, "layouts", "main.json");
@@ -127,10 +208,13 @@ export async function deploy({ repoRoot, herdrHome, activate = true } = {}) {
   );
 
   await copyDir(cocoSrc, cocoDest);
+  await copyDir(panelSrc, panelDest);
   await copyDir(sheetTabsSrc, cocoTabsDest);
   await fs.writeFile(path.join(cocoTabsDest, "main.js"), patchedTabsMain, "utf8");
   await fs.writeFile(cocoLayoutPath, `${JSON.stringify(patchedLayout, null, 2)}\n`, "utf8");
+
   execFileSync("herdr-app", ["check", cocoDest], { stdio: "inherit" });
+  execFileSync("herdr-app", ["check", panelDest], { stdio: "inherit" });
   execFileSync("herdr-app", ["check", cocoTabsDest], { stdio: "inherit" });
 
   if (activate) {
@@ -139,7 +223,7 @@ export async function deploy({ repoRoot, herdrHome, activate = true } = {}) {
     });
   }
 
-  return { cocoDest, cocoTabsDest, cocoLayoutPath };
+  return { cocoDest, panelDest, cocoTabsDest, cocoLayoutPath };
 }
 
 const isDirectRun =
@@ -148,6 +232,7 @@ const isDirectRun =
 if (isDirectRun) {
   const result = await deploy();
   console.log(`Deployed Coco mod: ${result.cocoDest}`);
+  console.log(`Deployed Side Panel tabs: ${result.panelDest}`);
   console.log(`Deployed Coco tab bar: ${result.cocoTabsDest}`);
   console.log(`Deployed layout: ${result.cocoLayoutPath}`);
 }

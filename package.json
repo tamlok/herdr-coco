@@ -5,7 +5,7 @@
   "description": "A Herdr app mod that shows talking threads for OMP and Copilot TUI sessions",
   "type": "module",
   "scripts": {
-    "check": "herdr-app check mods/coco",
+    "check": "herdr-app check mods/coco && herdr-app check mods/coco-panel",
     "test": "node --test",
     "deploy": "node scripts/install.mjs"
   }
