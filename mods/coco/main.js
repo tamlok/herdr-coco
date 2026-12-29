@@ -75,6 +75,31 @@ function truncateText(text, maxLen) {
   return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
 }
 
+function threadsEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.provider !== b.provider || a.id !== b.id || a.title !== b.title || a.updatedAt !== b.updatedAt) {
+    return false;
+  }
+  const am = a.messages || [];
+  const bm = b.messages || [];
+  if (am.length !== bm.length) return false;
+  for (let i = 0; i < am.length; i += 1) {
+    const x = am[i];
+    const y = bm[i];
+    if (x.id !== y.id || x.role !== y.role || x.text !== y.text || x.timestamp !== y.timestamp || x.model !== y.model) {
+      return false;
+    }
+    const xt = x.tools || [];
+    const yt = y.tools || [];
+    if (xt.length !== yt.length) return false;
+    for (let j = 0; j < xt.length; j += 1) {
+      if (xt[j] !== yt[j]) return false;
+    }
+  }
+  return true;
+}
+
 export default class Coco extends View {
   init(_props, cx) {
     this.scroll = ScrollHandle.new();
@@ -95,9 +120,9 @@ export default class Coco extends View {
 
     cx.timer.every(3000, (cx) => {
       if (window()?.visible === false) return;
-      this.scheduleRefresh(cx, { forceScroll: false, urgent: false });
+      this.scheduleRefresh(cx, { forceScroll: false, urgent: false, showLoading: false });
     });
-    this.scheduleRefresh(cx, { forceScroll: true, urgent: true });
+    this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true });
   }
 
   async close() {
@@ -177,17 +202,17 @@ export default class Coco extends View {
   }
 
   scheduleRefresh(cx, options = {}) {
-    const { forceScroll = false, urgent = false } = options;
+    const { forceScroll = false, urgent = false, showLoading = false } = options;
     if (!urgent && this.refreshInFlight) {
       this.pendingRefresh = true;
       return;
     }
     cx.spawn(async (cx) => {
-      await this.refreshNow(cx, forceScroll);
+      await this.refreshNow(cx, { forceScroll, showLoading });
     });
   }
 
-  async refreshNow(cx, forceScroll) {
+  async refreshNow(cx, { forceScroll = false, showLoading = false } = {}) {
     const gen = ++this.loadGen;
     this.refreshInFlight = true;
     this.pendingRefresh = false;
@@ -197,19 +222,23 @@ export default class Coco extends View {
 
     if (!ctx.cwd || !ctx.activeProvider) {
       if (gen !== this.loadGen) return;
+      const hadState = Boolean(this.activeSession || this.thread || this.error || this.loading || this.watchedDir);
       this.activeSession = null;
       this.thread = null;
       this.error = null;
       this.loading = false;
+      this.lastThreadId = null;
       this.refreshInFlight = false;
       this.stopWatch();
-      cx.notify();
+      if (hadState || contextChanged) cx.notify();
       return;
     }
 
     const wasNearBottom = forceScroll || contextChanged || this.isNearBottom();
-    this.loading = true;
-    cx.notify();
+    if (showLoading) {
+      this.loading = true;
+      cx.notify();
+    }
 
     try {
       const discovered = await discoverSessionsForCwd(
@@ -230,6 +259,13 @@ export default class Coco extends View {
       const thread = chosen ? await loadSessionThread(chosen, herdrFsAdapter) : null;
       if (gen !== this.loadGen) return;
 
+      const changed =
+        contextChanged ||
+        !threadsEqual(this.thread, thread) ||
+        chosen?.id !== this.activeSession?.id ||
+        Boolean(this.error) ||
+        this.loading;
+
       this.activeSession = chosen;
       this.thread = thread;
       this.error = null;
@@ -237,13 +273,15 @@ export default class Coco extends View {
 
       this.startWatch(chosen?.watchDir || null, cx);
 
-      const msgCount = thread?.messages?.length || 0;
-      const switchedThread = thread?.id !== this.lastThreadId;
-      if (msgCount > 0 && (wasNearBottom || switchedThread)) {
-        this.scroll.scroll_to_item(msgCount - 1);
+      if (changed) {
+        const msgCount = thread?.messages?.length || 0;
+        const switchedThread = thread?.id !== this.lastThreadId;
+        if (msgCount > 0 && (wasNearBottom || switchedThread)) {
+          this.scroll.scroll_to_item(msgCount - 1);
+        }
+        this.lastThreadId = thread?.id || null;
+        cx.notify();
       }
-      this.lastThreadId = thread?.id || null;
-      cx.notify();
     } catch (err) {
       if (gen !== this.loadGen) return;
       this.error = String(err?.message || err || "Failed to read session files.");
@@ -254,7 +292,7 @@ export default class Coco extends View {
         this.refreshInFlight = false;
         if (this.pendingRefresh) {
           this.pendingRefresh = false;
-          this.scheduleRefresh(cx, { forceScroll: false, urgent: false });
+          this.scheduleRefresh(cx, { forceScroll: false, urgent: false, showLoading: false });
         }
       }
     }
@@ -269,7 +307,7 @@ export default class Coco extends View {
 
     if (!checking() && this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
       this.syncContext(ctx);
-      this.scheduleRefresh(cx, { forceScroll: true, urgent: true });
+      this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true });
     }
 
     return v_flex()
@@ -331,7 +369,7 @@ export default class Coco extends View {
                   .text_size(11)
                   .text_color(t.muted)
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.scheduleRefresh(cx, { forceScroll: false, urgent: true }))
+                  .on_click((_e, cx) => this.scheduleRefresh(cx, { forceScroll: false, urgent: true, showLoading: true }))
                   .child(this.loading ? "…" : "Refresh")
               )
               .when(Boolean(overlayId), (el) =>
