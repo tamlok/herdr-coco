@@ -24,10 +24,14 @@ import {
   resolveActiveCwd,
   resolveFocusedPaneTitle,
   resolveFocusedTerminalAddress,
-  selectActiveSession,
   summarizeTools
 } from "./sessions.js";
-import { discoverSessionsForCwd, loadSessionThread } from "./loader.js";
+import {
+  classifyWatchBatch,
+  mergePendingRefresh,
+  refreshActiveSession,
+  resolveQueuedRefresh
+} from "./loader.js";
 
 function isNotFoundError(err) {
   const code = err?.code;
@@ -108,11 +112,13 @@ export default class Coco extends View {
     this.error = null;
     this.loading = false;
     this.refreshInFlight = false;
-    this.pendingRefresh = false;
+    this.pendingRefresh = null;
     this.loadGen = 0;
     this.watchGen = 0;
     this.watchHandle = null;
     this.watchedDir = null;
+    this.watchActive = false;
+    this.lastReconcileAt = 0;
     this.lastContextKey = null;
     this.lastThreadId = null;
 
@@ -120,9 +126,9 @@ export default class Coco extends View {
 
     cx.timer.every(3000, (cx) => {
       if (window()?.visible === false) return;
-      this.scheduleRefresh(cx, { forceScroll: false, urgent: false, showLoading: false });
+      this.scheduleRefresh(cx, { forceScroll: false, urgent: false, showLoading: false, source: "timer" });
     });
-    this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true });
+    this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true, forceRediscover: true, source: "manual" });
   }
 
   async close() {
@@ -136,6 +142,7 @@ export default class Coco extends View {
       this.watchHandle = null;
     }
     this.watchedDir = null;
+    this.watchActive = false;
   }
 
   startWatch(dir, cx) {
@@ -143,24 +150,48 @@ export default class Coco extends View {
       this.stopWatch();
       return;
     }
-    if (dir === this.watchedDir) return;
+    if (dir === this.watchedDir && this.watchActive) return;
     this.stopWatch();
     this.watchedDir = dir;
+    this.watchActive = true;
     const token = this.watchGen;
 
     cx.spawn(async (cx) => {
-      while (token === this.watchGen) {
-        const handle = watchFolder(dir);
-        this.watchHandle = handle;
-        let changed;
-        try {
-          changed = await handle;
-        } catch {
-          break;
+      try {
+        while (token === this.watchGen) {
+          const handle = watchFolder(dir);
+          this.watchHandle = handle;
+          let changed;
+          try {
+            changed = await handle;
+          } catch {
+            break;
+          }
+          if (token !== this.watchGen) break;
+          const activeFilePath = this.activeSession?.filePath || null;
+          const kind = classifyWatchBatch(changed, activeFilePath);
+          if (kind === "active-only") {
+            this.scheduleRefresh(cx, {
+              forceScroll: false,
+              urgent: false,
+              forceRediscover: false,
+              source: "watch-active",
+              activeFilePath
+            });
+          } else if (kind === "rediscover") {
+            this.scheduleRefresh(cx, {
+              forceScroll: false,
+              urgent: false,
+              forceRediscover: true,
+              source: "watch"
+            });
+          }
         }
-        if (token !== this.watchGen) break;
-        if (Array.isArray(changed) && changed.length > 0) {
-          this.scheduleRefresh(cx, { forceScroll: false, urgent: false });
+      } finally {
+        if (token === this.watchGen) {
+          this.watchActive = false;
+          this.watchHandle = null;
+          this.watchedDir = null;
         }
       }
     });
@@ -189,6 +220,8 @@ export default class Coco extends View {
       this.thread = null;
       this.error = null;
       this.lastThreadId = null;
+      this.lastReconcileAt = 0;
+      this.pendingRefresh = null;
       this.stopWatch();
     }
     return changed;
@@ -202,20 +235,35 @@ export default class Coco extends View {
   }
 
   scheduleRefresh(cx, options = {}) {
-    const { forceScroll = false, urgent = false, showLoading = false } = options;
+    const {
+      forceScroll = false,
+      urgent = false,
+      showLoading = false,
+      forceRediscover = false,
+      source = "manual",
+      activeFilePath = null
+    } = options;
     if (!urgent && this.refreshInFlight) {
-      this.pendingRefresh = true;
+      this.pendingRefresh = mergePendingRefresh(this.pendingRefresh, {
+        forceScroll,
+        showLoading,
+        forceRediscover,
+        source,
+        activeFilePath
+      });
       return;
     }
+    if (urgent) {
+      this.pendingRefresh = null;
+    }
     cx.spawn(async (cx) => {
-      await this.refreshNow(cx, { forceScroll, showLoading });
+      await this.refreshNow(cx, { forceScroll, showLoading, forceRediscover, source });
     });
   }
 
-  async refreshNow(cx, { forceScroll = false, showLoading = false } = {}) {
+  async refreshNow(cx, { forceScroll = false, showLoading = false, forceRediscover = false, source = "manual" } = {}) {
     const gen = ++this.loadGen;
     this.refreshInFlight = true;
-    this.pendingRefresh = false;
 
     const ctx = this.readLiveContext();
     const contextChanged = this.syncContext(ctx);
@@ -228,7 +276,9 @@ export default class Coco extends View {
       this.error = null;
       this.loading = false;
       this.lastThreadId = null;
+      this.lastReconcileAt = 0;
       this.refreshInFlight = false;
+      this.pendingRefresh = null;
       this.stopWatch();
       if (hadState || contextChanged) cx.notify();
       return;
@@ -241,23 +291,32 @@ export default class Coco extends View {
     }
 
     try {
-      const discovered = await discoverSessionsForCwd(
-        ctx.cwd,
+      const now = Date.now();
+      const result = await refreshActiveSession(
+        ctx,
+        {
+          activeSession: this.activeSession,
+          thread: this.thread,
+          hasError: Boolean(this.error)
+        },
         home(),
         herdrFsAdapter,
-        ctx.activeProvider
+        {
+          forceRediscover: forceRediscover || contextChanged,
+          source,
+          watchActive: this.watchActive,
+          now,
+          lastReconcileAt: this.lastReconcileAt,
+          isCancelled: () => gen !== this.loadGen
+        }
       );
       if (gen !== this.loadGen) return;
+      if (result.skipped) return;
 
-      const chosen = selectActiveSession(discovered, {
-        provider: ctx.activeProvider,
-        liveSessionId: ctx.liveSessionId,
-        launchSessionHint: ctx.launchSessionHint,
-        paneTitle: ctx.paneTitle
-      });
-
-      const thread = chosen ? await loadSessionThread(chosen, herdrFsAdapter) : null;
-      if (gen !== this.loadGen) return;
+      const { activeSession: chosen, thread, reconciled } = result;
+      if (reconciled) {
+        this.lastReconcileAt = now;
+      }
 
       const changed =
         contextChanged ||
@@ -290,9 +349,10 @@ export default class Coco extends View {
     } finally {
       if (gen === this.loadGen) {
         this.refreshInFlight = false;
-        if (this.pendingRefresh) {
-          this.pendingRefresh = false;
-          this.scheduleRefresh(cx, { forceScroll: false, urgent: false, showLoading: false });
+        const queued = resolveQueuedRefresh(this.pendingRefresh, this.activeSession?.filePath);
+        this.pendingRefresh = null;
+        if (queued) {
+          this.scheduleRefresh(cx, { ...queued, urgent: false });
         }
       }
     }
@@ -307,7 +367,7 @@ export default class Coco extends View {
 
     if (!checking() && this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
       this.syncContext(ctx);
-      this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true });
+      this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true, forceRediscover: true, source: "manual" });
     }
 
     return v_flex()
@@ -369,7 +429,7 @@ export default class Coco extends View {
                   .text_size(11)
                   .text_color(t.muted)
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.scheduleRefresh(cx, { forceScroll: false, urgent: true, showLoading: true }))
+                  .on_click((_e, cx) => this.scheduleRefresh(cx, { forceScroll: false, urgent: true, showLoading: true, forceRediscover: true, source: "manual" }))
                   .child(this.loading ? "…" : "Refresh")
               )
               .when(Boolean(overlayId), (el) =>

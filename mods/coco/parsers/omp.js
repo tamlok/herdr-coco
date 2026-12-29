@@ -101,8 +101,85 @@ export function parseOmpHeaderFromEntries(entries, fallbackId = "") {
   return { id, cwd, title, updatedAt };
 }
 
+const OMP_HEADER_LINE_RE = /"type"\s*:\s*"(?:session|title(?:_change)?)"/;
+const OMP_ESCAPED_HEADER_RE = /"(?=[^"\r\n]*"\s*:)[^"\r\n]*\\u|"type"\s*:\s*"[^"\r\n]*\\u/;
+
+function couldBeHeaderLine(trimmed) {
+  if (OMP_HEADER_LINE_RE.test(trimmed)) return true;
+  return trimmed.includes("\\u") && OMP_ESCAPED_HEADER_RE.test(trimmed);
+}
+
 export function parseOmpHeader(rawText, fallbackId = "") {
-  return parseOmpHeaderFromEntries(parseJsonlLines(rawText), fallbackId);
+  if (typeof rawText !== "string" || !rawText.trim()) {
+    return { id: fallbackId, cwd: null, title: "", updatedAt: null };
+  }
+
+  const lines = rawText.split(/\r?\n/);
+  let id = fallbackId;
+  let cwd = null;
+  let title = "";
+  let headerUpdatedAt = null;
+  let lastHeaderTimestampIdx = -1;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || !couldBeHeaderLine(trimmed)) continue;
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (entry?.type === "session") {
+      if (entry.id) id = String(entry.id);
+      if (entry.cwd) cwd = String(entry.cwd);
+      if (entry.timestamp) {
+        const ts = String(entry.timestamp);
+        if (!ts) {
+          return parseOmpHeaderFromEntries(parseJsonlLines(rawText), fallbackId);
+        }
+        if (!headerUpdatedAt) headerUpdatedAt = ts;
+      }
+    } else if (entry?.type === "title" || entry?.type === "title_change") {
+      if (typeof entry.title === "string" && entry.title.trim()) {
+        title = entry.title.trim();
+      }
+      const rawTs = entry.updatedAt || entry.timestamp;
+      if (rawTs) {
+        const ts = String(rawTs);
+        if (!ts) {
+          return parseOmpHeaderFromEntries(parseJsonlLines(rawText), fallbackId);
+        }
+        headerUpdatedAt = ts;
+        lastHeaderTimestampIdx = i;
+      }
+    }
+  }
+
+  let updatedAt = headerUpdatedAt;
+  for (let i = lines.length - 1; i > lastHeaderTimestampIdx; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || (!trimmed.includes('"timestamp"') && !trimmed.includes("\\u"))) continue;
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!entry || entry.type === "session" || entry.type === "title" || entry.type === "title_change") {
+      continue;
+    }
+    if (entry.timestamp) {
+      const ts = String(entry.timestamp);
+      if (!ts) {
+        return parseOmpHeaderFromEntries(parseJsonlLines(rawText), fallbackId);
+      }
+      updatedAt = ts;
+      break;
+    }
+  }
+
+  return { id, cwd, title, updatedAt };
 }
 
 export function parseOmpSessionFromEntries(entries, fallbackMeta = {}) {
