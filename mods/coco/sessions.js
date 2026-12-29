@@ -65,9 +65,10 @@ export function resolveFocusedTerminalAddress(focusInfo, paneList) {
   return focusInfo?.terminal || pane?.terminal || null;
 }
 
-function getFocusedTerminalAndPane(focusInfo, paneList, terminalList) {
+function getFocusedEntities(focusInfo, paneList, terminalList, agentList) {
   const safePanes = Array.isArray(paneList) ? paneList : [];
   const safeTerminals = Array.isArray(terminalList) ? terminalList : [];
+  const safeAgents = Array.isArray(agentList) ? agentList : [];
 
   const pane =
     (focusInfo?.pane && safePanes.find((p) => p.pane === focusInfo.pane)) ||
@@ -79,76 +80,186 @@ function getFocusedTerminalAndPane(focusInfo, paneList, terminalList) {
   const terminal = terminalAddr
     ? safeTerminals.find((t) => t.address === terminalAddr) || null
     : null;
+  const agent = terminalAddr
+    ? safeAgents.find((a) => a.address === terminalAddr) || null
+    : null;
 
-  return { pane, terminal, terminalAddr };
+  return { pane, terminal, agent, terminalAddr };
+}
+
+const SHELL_EXECUTABLES = new Set([
+  "pwsh",
+  "pwsh.exe",
+  "powershell",
+  "powershell.exe",
+  "cmd",
+  "cmd.exe",
+  "bash",
+  "bash.exe",
+  "zsh",
+  "fish",
+  "sh",
+  "nu",
+  "nushell",
+  "elvish"
+]);
+
+function executableName(value) {
+  if (typeof value !== "string" || !value.trim()) return "";
+  const norm = value.trim().replace(/\\/g, "/");
+  const base = norm.split("/").pop() || "";
+  return base.toLowerCase();
+}
+
+function isKnownShell(value) {
+  return SHELL_EXECUTABLES.has(executableName(value));
 }
 
 function classifyProviderText(text) {
   if (typeof text !== "string" || !text) return null;
   const lower = text.toLowerCase();
-  if (/\bomp\b/.test(lower) || lower.includes("oh-my-pi") || lower.includes("oh_my_pi")) {
+  const base = executableName(lower).replace(/\.exe$/, "");
+  if (base === "omp" || /\bomp\b/.test(lower) || lower.includes("oh-my-pi") || lower.includes("oh_my_pi")) {
     return "omp";
   }
-  if (lower.includes("copilot")) {
+  if (base === "copilot" || /\bcopilot\b/.test(lower)) {
     return "copilot";
   }
   return null;
 }
 
-export function detectPreferredProvider(focusInfo, paneList, terminalList) {
-  const { pane, terminal } = getFocusedTerminalAndPane(focusInfo, paneList, terminalList);
-  const candidates = [
+export function detectActiveProvider(focusInfo, paneList, terminalList, agentList = []) {
+  const { pane, terminal, agent } = getFocusedEntities(focusInfo, paneList, terminalList, agentList);
+
+  const authoritative = [
+    terminal?.agent,
+    agent?.app,
     pane?.app,
+    terminal?.report?.app,
+    agent?.program?.key,
+    agent?.program?.name,
     pane?.program?.key,
     pane?.program?.name,
     terminal?.program?.key,
     terminal?.program?.name,
-    terminal?.report?.app,
-    Array.isArray(terminal?.argv) ? terminal.argv.join(" ") : terminal?.argv,
-    pane?.title,
-    terminal?.name
+    Array.isArray(terminal?.argv) ? terminal.argv[0] : null
   ];
 
-  for (const item of candidates) {
+  for (const item of authoritative) {
     const provider = classifyProviderText(item);
     if (provider) return provider;
   }
+
+  // If authoritative metadata confirms a plain shell, do not fall back to free-form titles.
+  if (
+    authoritative.some((item) => isKnownShell(item)) ||
+    (pane?.program?.shell && !pane?.program?.agent) ||
+    (terminal?.program?.shell && !terminal?.program?.agent)
+  ) {
+    return null;
+  }
+
+  const fallback = [
+    Array.isArray(terminal?.argv) ? terminal.argv.join(" ") : terminal?.argv,
+    agent?.title,
+    pane?.title,
+    terminal?.name
+  ];
+  for (const item of fallback) {
+    const provider = classifyProviderText(item);
+    if (provider) return provider;
+  }
+
   return null;
 }
 
-export function extractSessionHint(focusInfo, paneList, terminalList) {
-  const { pane, terminal } = getFocusedTerminalAndPane(focusInfo, paneList, terminalList);
+export function resolveFocusedPaneTitle(focusInfo, paneList, agentList = [], terminalList = []) {
+  const { pane, terminal, agent } = getFocusedEntities(focusInfo, paneList, terminalList, agentList);
+  for (const candidate of [agent?.title, pane?.title, terminal?.title, terminal?.name]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return "";
+}
+
+export function extractSessionHints(focusInfo, paneList, terminalList, agentList = []) {
+  const { pane, terminal, agent } = getFocusedEntities(focusInfo, paneList, terminalList, agentList);
+  const uuidRegex = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+
+  let liveSessionId = null;
+  if (typeof terminal?.report?.sessionId === "string" && terminal.report.sessionId.trim()) {
+    liveSessionId = terminal.report.sessionId.trim();
+  } else {
+    for (const candidate of [agent?.title, pane?.title, terminal?.title, terminal?.name]) {
+      if (typeof candidate === "string") {
+        const m = candidate.match(uuidRegex);
+        if (m) {
+          liveSessionId = m[0].toLowerCase();
+          break;
+        }
+      }
+    }
+  }
+
+  let launchSessionHint = null;
   const argv = Array.isArray(terminal?.argv) ? terminal.argv : [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i] ?? "");
     if ((arg === "--resume" || arg === "--session" || arg === "-r") && argv[i + 1]) {
-      return String(argv[i + 1]).trim();
+      launchSessionHint = String(argv[i + 1]).trim();
+      break;
     }
     const eq = arg.match(/^--(?:resume|session)=(.+)$/);
-    if (eq && eq[1]) return eq[1].trim();
+    if (eq && eq[1]) {
+      launchSessionHint = eq[1].trim();
+      break;
+    }
   }
 
-  const uuidRegex = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
-  for (const candidate of [terminal?.report?.sessionId, pane?.title, terminal?.name]) {
-    if (typeof candidate === "string") {
-      const m = candidate.match(uuidRegex);
-      if (m) return m[0].toLowerCase();
-    }
+  return { liveSessionId, launchSessionHint };
+}
+
+export function normalizeTitleForMatch(text) {
+  if (typeof text !== "string") return "";
+  return text
+    .replace(/^[^\p{L}\p{N}]+/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function scoreTitleMatch(sessionTitle, paneTitle) {
+  const s = normalizeTitleForMatch(sessionTitle);
+  const p = normalizeTitleForMatch(paneTitle);
+  if (!s || !p) return 0;
+  if (s === p) return 2;
+  if (s.length >= 6 && p.length >= 6 && (s.includes(p) || p.includes(s))) return 1;
+  return 0;
+}
+
+function findSessionById(sessions, hint, { allowPrefix = false } = {}) {
+  if (typeof hint !== "string" || !hint.trim()) return null;
+  const needle = hint.trim().toLowerCase();
+  const exact = sessions.filter((s) => String(s.id || "").toLowerCase() === needle);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return null;
+  if (allowPrefix && needle.length >= 8) {
+    const prefix = sessions.filter((s) => String(s.id || "").toLowerCase().startsWith(needle));
+    return prefix.length === 1 ? prefix[0] : null;
   }
   return null;
 }
 
-export function buildContextKey(cwd, terminalAddr, preferredProvider, sessionHint) {
-  return `${normalizePath(cwd)}::${terminalAddr || ""}::${preferredProvider || ""}::${sessionHint || ""}`;
-}
-
-export function reconcileContext(prevKey, nextKey, manualSessionId) {
-  const changed = prevKey !== null && prevKey !== nextKey;
-  return {
-    changed,
-    nextContextKey: nextKey,
-    manualSessionId: changed ? null : manualSessionId
-  };
+export function buildContextKey(cwd, terminalAddr, activeProvider, paneTitle, liveSessionId, launchSessionHint) {
+  return [
+    normalizePath(cwd),
+    terminalAddr || "",
+    activeProvider || "",
+    paneTitle || "",
+    liveSessionId || "",
+    launchSessionHint || ""
+  ].join("::");
 }
 
 export function parseTimestampMs(value) {
@@ -158,62 +269,63 @@ export function parseTimestampMs(value) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function compareSessions(a, b, preferredProvider) {
-  if (preferredProvider) {
-    const aMatch = a.provider === preferredProvider ? 1 : 0;
-    const bMatch = b.provider === preferredProvider ? 1 : 0;
-    if (aMatch !== bMatch) return bMatch - aMatch;
-  }
-
-  const aExact = a.cwdExact ? 1 : 0;
-  const bExact = b.cwdExact ? 1 : 0;
-  if (aExact !== bExact) return bExact - aExact;
-
-  const aInUse = a.inUse ? 1 : 0;
-  const bInUse = b.inUse ? 1 : 0;
-  if (aInUse !== bInUse) return bInUse - aInUse;
-
-  const aTime = parseTimestampMs(a.updatedAt);
-  const bTime = parseTimestampMs(b.updatedAt);
-  if (aTime !== bTime) return bTime - aTime;
-
-  return String(a.id || "").localeCompare(String(b.id || ""));
-}
-
-export function selectBestSession(sessions, options = {}) {
+export function selectActiveSession(sessions, options = {}) {
   if (!Array.isArray(sessions) || sessions.length === 0) return null;
-  const { preferredProvider = null, sessionHint = null, manualSessionId = null } = options;
+  const {
+    provider = null,
+    liveSessionId = null,
+    launchSessionHint = null,
+    paneTitle = ""
+  } = options;
 
-  if (manualSessionId) {
-    const manual = sessions.find((s) => s.id === manualSessionId);
-    if (manual) return manual;
+  let candidates = provider ? sessions.filter((s) => s.provider === provider) : sessions;
+  if (provider === "copilot") {
+    // Only actively locked (inUse) Copilot sessions can match a live pane.
+    candidates = candidates.filter((s) => s.inUse);
+  }
+  if (candidates.length === 0) return null;
+
+  // 1. Authoritative live session ID must match exactly or return null (never fall back to unrelated history).
+  if (liveSessionId) {
+    return findSessionById(candidates, liveSessionId, { allowPrefix: false });
   }
 
-  if (typeof sessionHint === "string" && sessionHint.trim()) {
-    const hint = sessionHint.trim().toLowerCase();
-    const exact = sessions.find((s) => String(s.id || "").toLowerCase() === hint);
-    if (exact) return exact;
-    if (hint.length >= 8) {
-      const prefix = sessions.find((s) => String(s.id || "").toLowerCase().startsWith(hint));
-      if (prefix) return prefix;
+  // 2. Live pane title match beats stale launch-time --resume arguments.
+  if (paneTitle) {
+    const scored = candidates
+      .map((s) => ({ session: s, score: scoreTitleMatch(s.title, paneTitle) }))
+      .filter((x) => x.score > 0);
+    if (scored.length > 0) {
+      const maxScore = Math.max(...scored.map((x) => x.score));
+      const topTier = scored.filter((x) => x.score === maxScore).map((x) => x.session);
+      if (topTier.length === 1) return topTier[0];
+      if (launchSessionHint) {
+        const byHint = findSessionById(topTier, launchSessionHint, { allowPrefix: true });
+        if (byHint) return byHint;
+      }
+      const exactCwd = topTier.filter((s) => s.cwdExact);
+      if (exactCwd.length === 1) return exactCwd[0];
+      return null;
     }
   }
 
-  const sorted = [...sessions].sort((a, b) => compareSessions(a, b, preferredProvider));
-  return sorted[0] || null;
-}
-
-export function selectVisibleSessions(sessions, activeSessionId, showAll, maxCollapsed = 5) {
-  if (!Array.isArray(sessions)) return [];
-  if (showAll || sessions.length <= maxCollapsed) return sessions;
-  const visible = sessions.slice(0, maxCollapsed);
-  if (activeSessionId && !visible.some((s) => s.id === activeSessionId)) {
-    const active = sessions.find((s) => s.id === activeSessionId);
-    if (active) {
-      return [...visible.slice(0, maxCollapsed - 1), active];
-    }
+  // 3. Explicit launch-time session hint must match unambiguously or return null.
+  if (launchSessionHint) {
+    return findSessionById(candidates, launchSessionHint, { allowPrefix: true });
   }
-  return visible;
+  // 4. Without ID, title match, or hint, only an unambiguous single active candidate matches.
+  if (provider === "copilot") {
+    if (candidates.length === 1) return candidates[0];
+    const exactCwd = candidates.filter((s) => s.cwdExact);
+    return exactCwd.length === 1 ? exactCwd[0] : null;
+  }
+
+  if (provider === "omp") {
+    const exact = candidates.filter((s) => s.cwdExact);
+    return exact.length === 1 ? exact[0] : null;
+  }
+
+  return null;
 }
 
 export function formatTime(isoString) {

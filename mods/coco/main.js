@@ -2,6 +2,7 @@ import { View, div } from "gpui-kit";
 import { ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 import {
+  agents,
   checking,
   closeOverlay,
   focused,
@@ -17,14 +18,13 @@ import {
 import {
   baseName,
   buildContextKey,
-  detectPreferredProvider,
-  extractSessionHint,
+  detectActiveProvider,
+  extractSessionHints,
   formatTime,
-  reconcileContext,
   resolveActiveCwd,
+  resolveFocusedPaneTitle,
   resolveFocusedTerminalAddress,
-  selectBestSession,
-  selectVisibleSessions,
+  selectActiveSession,
   summarizeTools
 } from "./sessions.js";
 import { discoverSessionsForCwd, loadSessionThread } from "./loader.js";
@@ -78,12 +78,9 @@ function truncateText(text, maxLen) {
 export default class Coco extends View {
   init(_props, cx) {
     this.scroll = ScrollHandle.new();
-    this.sessions = [];
     this.activeSession = null;
     this.thread = null;
     this.error = null;
-    this.manualSessionId = null;
-    this.showAllSessions = false;
     this.loading = false;
     this.refreshInFlight = false;
     this.pendingRefresh = false;
@@ -92,7 +89,6 @@ export default class Coco extends View {
     this.watchHandle = null;
     this.watchedDir = null;
     this.lastContextKey = null;
-    this.lastRenderedCount = 0;
     this.lastThreadId = null;
 
     if (checking()) return;
@@ -150,29 +146,27 @@ export default class Coco extends View {
     const p = panes();
     const t = terminals();
     const s = spaces();
+    const a = agents();
     const cwd = resolveActiveCwd(f, p, s);
-    const preferredProvider = detectPreferredProvider(f, p, t);
-    const sessionHint = extractSessionHint(f, p, t);
+    const activeProvider = detectActiveProvider(f, p, t, a);
+    const paneTitle = resolveFocusedPaneTitle(f, p, a, t);
+    const { liveSessionId, launchSessionHint } = extractSessionHints(f, p, t, a);
     const terminalAddr = resolveFocusedTerminalAddress(f, p);
-    const key = buildContextKey(cwd, terminalAddr, preferredProvider, sessionHint);
-    return { cwd, preferredProvider, sessionHint, terminalAddr, key };
+    const key = buildContextKey(cwd, terminalAddr, activeProvider, paneTitle, liveSessionId, launchSessionHint);
+    return { cwd, activeProvider, paneTitle, liveSessionId, launchSessionHint, terminalAddr, key };
   }
 
   syncContext(ctx) {
-    const next = reconcileContext(this.lastContextKey, ctx.key, this.manualSessionId);
-    this.lastContextKey = next.nextContextKey;
-    this.manualSessionId = next.manualSessionId;
-    if (next.changed) {
-      this.sessions = [];
+    const changed = this.lastContextKey !== null && this.lastContextKey !== ctx.key;
+    this.lastContextKey = ctx.key;
+    if (changed) {
       this.activeSession = null;
       this.thread = null;
       this.error = null;
       this.lastThreadId = null;
-      this.lastRenderedCount = 0;
-      this.showAllSessions = false;
       this.stopWatch();
     }
-    return next.changed;
+    return changed;
   }
 
   isNearBottom() {
@@ -201,9 +195,8 @@ export default class Coco extends View {
     const ctx = this.readLiveContext();
     const contextChanged = this.syncContext(ctx);
 
-    if (!ctx.cwd) {
+    if (!ctx.cwd || !ctx.activeProvider) {
       if (gen !== this.loadGen) return;
-      this.sessions = [];
       this.activeSession = null;
       this.thread = null;
       this.error = null;
@@ -219,19 +212,24 @@ export default class Coco extends View {
     cx.notify();
 
     try {
-      const discovered = await discoverSessionsForCwd(ctx.cwd, home(), herdrFsAdapter);
+      const discovered = await discoverSessionsForCwd(
+        ctx.cwd,
+        home(),
+        herdrFsAdapter,
+        ctx.activeProvider
+      );
       if (gen !== this.loadGen) return;
 
-      const chosen = selectBestSession(discovered, {
-        preferredProvider: ctx.preferredProvider,
-        sessionHint: ctx.sessionHint,
-        manualSessionId: this.manualSessionId
+      const chosen = selectActiveSession(discovered, {
+        provider: ctx.activeProvider,
+        liveSessionId: ctx.liveSessionId,
+        launchSessionHint: ctx.launchSessionHint,
+        paneTitle: ctx.paneTitle
       });
 
       const thread = chosen ? await loadSessionThread(chosen, herdrFsAdapter) : null;
       if (gen !== this.loadGen) return;
 
-      this.sessions = discovered;
       this.activeSession = chosen;
       this.thread = thread;
       this.error = null;
@@ -244,7 +242,6 @@ export default class Coco extends View {
       if (msgCount > 0 && (wasNearBottom || switchedThread)) {
         this.scroll.scroll_to_item(msgCount - 1);
       }
-      this.lastRenderedCount = msgCount;
       this.lastThreadId = thread?.id || null;
       cx.notify();
     } catch (err) {
@@ -261,11 +258,6 @@ export default class Coco extends View {
         }
       }
     }
-  }
-
-  selectSession(sessionId, cx) {
-    this.manualSessionId = sessionId;
-    this.scheduleRefresh(cx, { forceScroll: true, urgent: true });
   }
 
   render(cx) {
@@ -286,13 +278,12 @@ export default class Coco extends View {
       .bg(bare ? t.background : t.surface)
       .text_color(t.foreground)
       .child(this.renderHeader(t, ctx, overlayId, bare))
-      .when(this.sessions.length > 1, (el) => el.child(this.renderSessionBar(t, bare)))
       .when(Boolean(this.error), (el) => el.child(this.renderErrorBanner(t)))
       .child(this.renderThreadBody(t, ctx));
   }
 
   renderHeader(t, ctx, overlayId, bare) {
-    const provider = this.thread?.provider || this.activeSession?.provider || ctx.preferredProvider;
+    const provider = this.thread?.provider || this.activeSession?.provider || ctx.activeProvider;
     const title = this.thread?.title || this.activeSession?.title || "Talking Threads";
     const workspace = baseName(ctx.cwd) || "No workspace";
 
@@ -369,70 +360,6 @@ export default class Coco extends View {
       );
   }
 
-  renderSessionBar(t, bare) {
-    const activeId = this.activeSession?.id || null;
-    const visible = selectVisibleSessions(this.sessions, activeId, this.showAllSessions, 5);
-    const hiddenCount = this.sessions.length - visible.length;
-    const showToggle = hiddenCount > 0 || (this.showAllSessions && this.sessions.length > 5);
-
-    const pills = h_flex()
-      .flex_wrap()
-      .gap(6)
-      .children(
-        visible.map((session) => {
-          const isActive = session.id === activeId;
-          const label = `${providerLabel(session.provider)} · ${truncateText(session.title || session.id, 18)}`;
-          return div()
-            .id(`coco-session-${session.id}`)
-            .px(7)
-            .py(3)
-            .rounded(4)
-            .text_size(11)
-            .border(1)
-            .border_color(isActive ? t.accent : t.border)
-            .bg(isActive ? t.selected : t.raised)
-            .text_color(isActive ? t.foreground : t.muted)
-            .hover((s) => s.bg(isActive ? t.selected : t.hover))
-            .on_click((_e, cx) => this.selectSession(session.id, cx))
-            .child(label);
-        })
-      );
-
-    return v_flex()
-      .px(10)
-      .py(6)
-      .gap(6)
-      .bg(bare ? t.background : t.chrome)
-      .border_b(1)
-      .border_color(t.border)
-      .child(
-        this.showAllSessions
-          ? v_flex().id("coco-sessions-scroll").max_h(120).overflow_y_scrollbar().child(pills)
-          : pills
-      )
-      .when(showToggle, (el) =>
-        el.child(
-          h_flex()
-            .justify_end()
-            .child(
-              div()
-                .id("coco-sessions-toggle")
-                .px(7)
-                .py(2)
-                .rounded(4)
-                .text_size(11)
-                .text_color(t.accent)
-                .hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => {
-                  this.showAllSessions = !this.showAllSessions;
-                  cx.notify();
-                })
-                .child(this.showAllSessions ? "Show fewer" : `+${hiddenCount} more`)
-            )
-        )
-      );
-  }
-
   renderErrorBanner(t) {
     return h_flex()
       .px(12)
@@ -454,19 +381,19 @@ export default class Coco extends View {
   }
 
   renderThreadBody(t, ctx) {
-    if (!ctx.cwd) {
+    if (!ctx.cwd || !ctx.activeProvider) {
       return this.renderEmpty(
         t,
-        "No active workspace",
-        "Focus a terminal pane running an OMP or Copilot TUI session."
+        "No active OMP or Copilot session",
+        "Focus a pane running OMP or Copilot TUI to view its talking thread."
       );
     }
 
     if (!this.thread) {
       return this.renderEmpty(
         t,
-        this.loading ? "Loading session…" : this.error ? "Could not load session" : "No session found",
-        this.error || `No OMP or Copilot sessions matched ${baseName(ctx.cwd)}.`
+        this.loading ? "Loading active session…" : this.error ? "Could not load session" : "No matching session",
+        this.error || `Could not match the active ${providerLabel(ctx.activeProvider)} pane in ${baseName(ctx.cwd)}.`
       );
     }
 
@@ -475,7 +402,7 @@ export default class Coco extends View {
       return this.renderEmpty(
         t,
         "No talking turns yet",
-        "Start a conversation in OMP or Copilot and it will appear here."
+        "Start a conversation in this pane and it will appear here."
       );
     }
 

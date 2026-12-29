@@ -3,10 +3,9 @@ A Herdr mod that shapes a real co-worker/co-learner/co-friend
 
 ## Features
 
-- **Chat-like talking threads side panel** (`mods/coco/`) showing the current session's conversation turns with Markdown rendering and compact tool-call badges.
+- **Chat-like talking threads side panel** (`mods/coco/`) showing the active session's conversation turns for the currently focused pane, with Markdown rendering and compact tool-call badges.
 - **Top-right icon-only toggle**: integrates beside **Files** and **Changes** via a cloned `coco-tabs` tab bar and `main-coco` layout.
-- **OMP & GitHub Copilot TUI support**: automatically discovers sessions matching the focused workspace `cwd` from `~/.omp/agent/sessions/` and `~/.copilot/session-state/`.
-- **Live updates & session switching**: watches the active session folder for updates, detects focus/workspace changes, and lets you switch between multiple sessions in the same workspace.
+- **OMP & GitHub Copilot TUI support**: detects whether the focused pane is running OMP or Copilot, matches its active session from `~/.omp/agent/sessions/` or `~/.copilot/session-state/`, and updates live via folder watching.
 
 ## Repository Layout
 
@@ -16,8 +15,8 @@ mods/
     mod.json             Herdr mod manifest
     icon.svg             Monochrome chat-threads icon for top-right toggle button
     main.js              GPUI chat panel view and live Herdr runtime wiring
-    sessions.js          Workspace/provider detection and session ranking
-    loader.js            Session discovery and thread loading (fs-adapter based)
+    sessions.js          Active-pane provider detection and session matching
+    loader.js            Provider-scoped session discovery and thread loading
     parsers/
       omp.js             OMP JSONL session parser
       copilot.js         Copilot workspace.yaml + events.jsonl parser
@@ -25,8 +24,8 @@ scripts/
   install.mjs            Cross-platform installer for mods/coco, coco-tabs, and main-coco layout
 tests/
   install.test.mjs       Unit tests for layout and tab-bar patching
-  parsers.test.mjs       Unit tests for OMP/Copilot parsers and loader
-  sessions.test.mjs      Unit tests for path matching and session selection
+  parsers.test.mjs       Unit tests for OMP/Copilot parsers and provider-scoped loader
+  sessions.test.mjs      Unit tests for active-pane detection and no-match policy
 package.json             Validation, test, and deploy scripts
 ```
 
@@ -76,7 +75,7 @@ When testing in a running Herdr window, verify:
 1. The icon-only **Coco** button appears at the top right beside **Files** and **Changes** with a **Coco** tooltip.
 2. Clicking **Coco** opens the right-side panel; clicking it again hides the panel.
 3. Switching among **Files**, **Changes**, and **Coco** selects the corresponding panel, and switching spaces restores the expected panel selection.
-4. **Open Coco** no longer appears in the command palette.
-5. Focus terminals in OMP and Copilot workspaces and confirm talking threads load and update live with Markdown rendering, selectable text, and tool badges.
-6. Switch between multiple sessions in the same workspace via the header pills (including `+N more` / `Show fewer`), then focus a different workspace to confirm selection resets cleanly.
-7. Scroll through a long conversation and verify empty states when no sessions exist.
+4. **Open Coco** does not appear in the command palette.
+5. Focus an OMP pane and a Copilot TUI pane (including two panes in the same workspace) and confirm the panel shows only the focused pane's active session with live updates, Markdown rendering, selectable text, and tool badges.
+6. Focus a plain shell pane (e.g., PowerShell) and confirm the previous conversation clears and shows the empty state.
+7. Scroll through a long conversation and verify behavior when no matching session exists.

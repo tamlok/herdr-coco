@@ -103,19 +103,20 @@ async function discoverCopilotSessions(normCwd, homeDir, fsAdapter) {
   return sessions;
 }
 
-export async function discoverSessionsForCwd(cwd, homeDir, fsAdapter) {
+export async function discoverSessionsForCwd(cwd, homeDir, fsAdapter, provider = null) {
   const normCwd = normalizePath(cwd);
-  if (!normCwd || !homeDir) return [];
-  const encodedOmp = encodeOmpCwd(cwd);
+  if (!normCwd || !homeDir || !provider) return [];
 
-  const [ompSessions, copilotSessions] = await Promise.all([
-    discoverOmpSessions(normCwd, encodedOmp, homeDir, fsAdapter),
-    discoverCopilotSessions(normCwd, homeDir, fsAdapter)
-  ]);
+  let found = [];
+  if (provider === "omp") {
+    found = await discoverOmpSessions(normCwd, encodeOmpCwd(cwd), homeDir, fsAdapter);
+  } else if (provider === "copilot") {
+    found = await discoverCopilotSessions(normCwd, homeDir, fsAdapter);
+  } else {
+    return [];
+  }
 
-  return [...ompSessions, ...copilotSessions].sort(
-    (a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt)
-  );
+  return found.sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt));
 }
 
 export async function loadSessionThread(session, fsAdapter) {

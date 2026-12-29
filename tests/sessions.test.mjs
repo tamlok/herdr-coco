@@ -2,16 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildContextKey,
-  detectPreferredProvider,
+  detectActiveProvider,
   encodeOmpCwd,
-  extractSessionHint,
+  extractSessionHints,
   isPathWithin,
   normalizePath,
-  reconcileContext,
   resolveActiveCwd,
+  resolveFocusedPaneTitle,
   resolveFocusedTerminalAddress,
-  selectBestSession,
-  selectVisibleSessions,
+  selectActiveSession,
   summarizeTools
 } from "../mods/coco/sessions.js";
 
@@ -34,76 +33,84 @@ test("encodeOmpCwd matches OMP session folder encoding", () => {
   assert.equal(encodeOmpCwd("/Users/dev/herdr-coco"), "--Users-dev-herdr-coco--");
 });
 
-test("detectPreferredProvider identifies OMP and Copilot terminals", () => {
+test("detectActiveProvider uses authoritative metadata and ignores shell panes with misleading titles", () => {
+  // hc ls --json reports terminal.agent = "omp"
   assert.equal(
-    detectPreferredProvider(
-      { pane: "p1", terminal: "t1" },
-      [{ pane: "p1", terminal: "t1", app: "omp", program: { key: "omp", name: "omp" } }],
-      [{ address: "t1", argv: ["omp"] }]
+    detectActiveProvider(
+      { pane: "p1", terminal: "t12" },
+      [{ pane: "p1", terminal: "t12", title: "📓 AGENTS: Refine VNote notebook MCP routing" }],
+      [{ address: "t12", agent: "omp" }]
     ),
     "omp"
   );
 
+  // Copilot CLI terminal
   assert.equal(
-    detectPreferredProvider(
+    detectActiveProvider(
       { pane: "p2", terminal: "t2" },
       [{ pane: "p2", terminal: "t2", title: "GitHub Copilot" }],
-      [{ address: "t2", argv: ["copilot"] }]
+      [{ address: "t2", agent: "copilot", argv: ["copilot"] }]
     ),
     "copilot"
   );
 
+  // Plain PowerShell pane whose title mentions Copilot must NOT match Copilot
   assert.equal(
-    detectPreferredProvider(
-      { pane: "p3", terminal: "t3" },
-      [{ pane: "p3", terminal: "t3", title: "pwsh" }],
-      [{ address: "t3", argv: ["pwsh"] }]
+    detectActiveProvider(
+      { pane: "p3", terminal: "t10" },
+      [{ pane: "p3", terminal: "t10", title: "Working on Copilot and OMP", program: { shell: true, agent: false } }],
+      [{ address: "t10", agent: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }]
+    ),
+    null
+  );
+
+  // Pane with authoritative shell program.key (without shell boolean) must NOT match title
+  assert.equal(
+    detectActiveProvider(
+      { pane: "p4", terminal: "t11" },
+      [{ pane: "p4", terminal: "t11", title: "Copilot notes", program: { key: "bash" } }],
+      [{ address: "t11" }]
     ),
     null
   );
 });
 
-test("extractSessionHint extracts resume/session flags or UUID from terminal metadata", () => {
-  assert.equal(
-    extractSessionHint(
-      { terminal: "t1" },
-      [],
-      [{ address: "t1", argv: ["copilot", "--resume", "f10a301b-6886-4852-93ce-9822f1b0fcd9"] }]
-    ),
-    "f10a301b-6886-4852-93ce-9822f1b0fcd9"
+test("extractSessionHints separates live session ID from launch-time argv hints", () => {
+  const hints = extractSessionHints(
+    { terminal: "t1" },
+    [{ pane: "p1", terminal: "t1", title: "Session 01a2bab1-c533-76ed-a301-0f4fa9be1edd" }],
+    [{ address: "t1", argv: ["omp", "--resume", "f10a301b-6886-4852-93ce-9822f1b0fcd9"] }]
   );
+  assert.equal(hints.liveSessionId, "01a2bab1-c533-76ed-a301-0f4fa9be1edd");
+  assert.equal(hints.launchSessionHint, "f10a301b-6886-4852-93ce-9822f1b0fcd9");
 
-  assert.equal(
-    extractSessionHint(
-      { terminal: "t2" },
-      [],
-      [{ address: "t2", argv: ["omp", "--session=01a2bab1-c533-76ed-a301-0f4fa9be1edd"] }]
-    ),
-    "01a2bab1-c533-76ed-a301-0f4fa9be1edd"
+  const opaque = extractSessionHints(
+    { terminal: "t2" },
+    [],
+    [{ address: "t2", report: { sessionId: "opaque-session-42" }, argv: ["omp", "--session=legacy-99"] }]
   );
+  assert.equal(opaque.liveSessionId, "opaque-session-42");
+  assert.equal(opaque.launchSessionHint, "legacy-99");
 });
 
-test("reconcileContext clears manual selection when only pane-derived terminal identity changes", () => {
+test("resolveFocusedPaneTitle and resolveFocusedTerminalAddress use focused pane fallback", () => {
   const panes = [
-    { pane: "p1", terminal: "t1", cwd: "Q:\\study\\demo", app: "omp" },
-    { pane: "p2", terminal: "t2", cwd: "Q:\\study\\demo", app: "omp" }
+    { pane: "p1", terminal: "t1", title: "📓 AGENTS: Refine VNote notebook MCP routing" },
+    { pane: "p2", terminal: "t2", title: "Other" }
   ];
-  const t1 = resolveFocusedTerminalAddress({ pane: "p1", terminal: null }, panes);
-  const t2 = resolveFocusedTerminalAddress({ pane: "p2", terminal: null }, panes);
-  assert.equal(t1, "t1");
-  assert.equal(t2, "t2");
-
-  const key1 = buildContextKey("Q:\\study\\demo", t1, "omp", null);
-  const key2 = buildContextKey("Q:\\study\\demo", t2, "omp", null);
-
-  const same = reconcileContext(key1, key1, "omp-old");
-  assert.equal(same.changed, false);
-  assert.equal(same.manualSessionId, "omp-old");
-
-  const switched = reconcileContext(key1, key2, "omp-old");
-  assert.equal(switched.changed, true);
-  assert.equal(switched.manualSessionId, null);
-  assert.equal(switched.nextContextKey, key2);
+  assert.equal(resolveFocusedTerminalAddress({ pane: "p1", terminal: null }, panes), "t1");
+  assert.equal(
+    resolveFocusedPaneTitle({ pane: "p1", terminal: null }, panes),
+    "📓 AGENTS: Refine VNote notebook MCP routing"
+  );
+  assert.notEqual(
+    buildContextKey("Q:\\demo", "t1", "omp", "Title A", null, null),
+    buildContextKey("Q:\\demo", "t1", "omp", "Title B", null, null)
+  );
+  assert.notEqual(
+    buildContextKey("Q:\\demo", "t1", "omp", "Same Title", null, null),
+    buildContextKey("Q:\\demo", "t2", "omp", "Same Title", null, null)
+  );
 });
 
 test("resolveActiveCwd falls back across focus, pane, and space", () => {
@@ -118,44 +125,103 @@ test("resolveActiveCwd falls back across focus, pane, and space", () => {
   );
 });
 
-test("selectBestSession honors manual pick, session hint, provider, inUse, and recency", () => {
-  const sessions = [
-    { id: "omp-old", provider: "omp", cwdExact: true, inUse: false, updatedAt: "2026-12-28T10:00:00Z" },
-    { id: "omp-new", provider: "omp", cwdExact: true, inUse: false, updatedAt: "2026-12-30T10:00:00Z" },
-    { id: "cop-live", provider: "copilot", cwdExact: true, inUse: true, updatedAt: "2026-12-29T10:00:00Z" },
-    { id: "cop-old", provider: "copilot", cwdExact: true, inUse: false, updatedAt: "2026-12-25T10:00:00Z" }
+test("selectActiveSession enforces explicit no-match policy and live title precedence", () => {
+  const ompSessions = [
+    { id: "omp-1", provider: "omp", title: "📓 AGENTS: Refine VNote notebook MCP routing", cwdExact: true, inUse: false, updatedAt: "2026-12-30T10:00:00Z" },
+    { id: "omp-2", provider: "omp", title: "🐛 FIX: Resolve auth timeout", cwdExact: true, inUse: false, updatedAt: "2026-12-29T10:00:00Z" }
   ];
 
+  // Unmatched liveSessionId returns null (never falls back to history)
   assert.equal(
-    selectBestSession(sessions, { preferredProvider: "omp", manualSessionId: "cop-old" }).id,
-    "cop-old"
+    selectActiveSession(ompSessions, { provider: "omp", liveSessionId: "00000000-0000-0000-0000-000000000000" }),
+    null
   );
-  assert.equal(
-    selectBestSession(sessions, { preferredProvider: "copilot", sessionHint: "omp-old" }).id,
-    "omp-old"
-  );
-  assert.equal(
-    selectBestSession(sessions, { preferredProvider: "omp" }).id,
-    "omp-new"
-  );
-  assert.equal(
-    selectBestSession(sessions, { preferredProvider: null }).id,
-    "cop-live"
-  );
-  assert.equal(
-    selectBestSession(sessions, { preferredProvider: "copilot", manualSessionId: "gone" }).id,
-    "cop-live"
-  );
-});
 
-test("selectVisibleSessions keeps active older session visible when collapsed", () => {
-  const sessions = Array.from({ length: 8 }, (_, i) => ({ id: `s${i}` }));
-  const collapsed = selectVisibleSessions(sessions, "s7", false, 5);
-  assert.equal(collapsed.length, 5);
-  assert.equal(collapsed.some((s) => s.id === "s7"), true);
+  // Live pane title beats stale launch-time --resume hint (same-terminal session switch)
+  assert.equal(
+    selectActiveSession(ompSessions, {
+      provider: "omp",
+      launchSessionHint: "omp-1",
+      paneTitle: "FIX: Resolve auth timeout"
+    })?.id,
+    "omp-2"
+  );
 
-  const expanded = selectVisibleSessions(sessions, "s7", true, 5);
-  assert.equal(expanded.length, 8);
+  // Multiple OMP sessions with no title, no liveSessionId, and no hint returns null (no guessing)
+  assert.equal(
+    selectActiveSession(ompSessions, { provider: "omp", paneTitle: "" }),
+    null
+  );
+
+  // Duplicate OMP titles without distinguishing hint return null (no guessing by recency)
+  const dupOmp = [
+    { id: "omp-a", provider: "omp", title: "Refactor parser", cwdExact: true, inUse: false, updatedAt: "2026-12-30T10:00:00Z" },
+    { id: "omp-b", provider: "omp", title: "Refactor parser", cwdExact: true, inUse: false, updatedAt: "2026-12-29T10:00:00Z" }
+  ];
+  assert.equal(selectActiveSession(dupOmp, { provider: "omp", paneTitle: "Refactor parser" }), null);
+  assert.equal(
+    selectActiveSession(dupOmp, { provider: "omp", paneTitle: "Refactor parser", launchSessionHint: "omp-b" })?.id,
+    "omp-b"
+  );
+
+  // Short exact title (e.g. "Fix" or "调试") beats stale launch hint
+  const shortTitleOmp = [
+    { id: "omp-old-1", provider: "omp", title: "Old task", cwdExact: true, inUse: false, updatedAt: "2026-12-29T10:00:00Z" },
+    { id: "omp-short", provider: "omp", title: "调试", cwdExact: true, inUse: false, updatedAt: "2026-12-30T10:00:00Z" }
+  ];
+  assert.equal(
+    selectActiveSession(shortTitleOmp, { provider: "omp", launchSessionHint: "omp-old-1", paneTitle: "调试" })?.id,
+    "omp-short"
+  );
+
+  // Authoritative opaque live ID must match exact only (never prefix-match even a single candidate)
+  const singlePrefixOmp = [
+    { id: "opaque-session-420", provider: "omp", title: "A", cwdExact: true, inUse: false, updatedAt: "2026-12-30T10:00:00Z" }
+  ];
+  assert.equal(selectActiveSession(singlePrefixOmp, { provider: "omp", liveSessionId: "opaque-session-42" }), null);
+  assert.equal(
+    selectActiveSession(singlePrefixOmp, { provider: "omp", launchSessionHint: "opaque-session-42" })?.id,
+    "opaque-session-420"
+  );
+
+  // Ambiguous launch prefix returns null
+  const multiPrefixOmp = [
+    ...singlePrefixOmp,
+    { id: "opaque-session-421", provider: "omp", title: "B", cwdExact: true, inUse: false, updatedAt: "2026-12-29T10:00:00Z" }
+  ];
+  assert.equal(selectActiveSession(multiPrefixOmp, { provider: "omp", launchSessionHint: "opaque-session-42" }), null);
+
+  // Single unambiguous OMP session in exact cwd matches
+  assert.equal(
+    selectActiveSession([ompSessions[0]], { provider: "omp", paneTitle: "" })?.id,
+    "omp-1"
+  );
+
+  // Inactive Copilot sessions must NEVER match even when ID, title, or launch hint matches
+  const copInactive = [
+    { id: "cop-old", provider: "copilot", title: "Debug auth", cwdExact: true, inUse: false, updatedAt: "2026-12-30T10:00:00Z" }
+  ];
+  assert.equal(selectActiveSession(copInactive, { provider: "copilot" }), null);
+  assert.equal(selectActiveSession(copInactive, { provider: "copilot", liveSessionId: "cop-old" }), null);
+  assert.equal(selectActiveSession(copInactive, { provider: "copilot", paneTitle: "Debug auth" }), null);
+  assert.equal(selectActiveSession(copInactive, { provider: "copilot", launchSessionHint: "cop-old" }), null);
+
+  // Single locked Copilot session matches; two ambiguous locked Copilot sessions return null
+  const copOneLive = [
+    ...copInactive,
+    { id: "cop-live-1", provider: "copilot", title: "Live 1", cwdExact: true, inUse: true, updatedAt: "2026-12-29T10:00:00Z" }
+  ];
+  assert.equal(selectActiveSession(copOneLive, { provider: "copilot" })?.id, "cop-live-1");
+
+  const copTwoLive = [
+    ...copOneLive,
+    { id: "cop-live-2", provider: "copilot", title: "Live 2", cwdExact: true, inUse: true, updatedAt: "2026-12-30T10:00:00Z" }
+  ];
+  assert.equal(selectActiveSession(copTwoLive, { provider: "copilot" }), null);
+  assert.equal(
+    selectActiveSession(copTwoLive, { provider: "copilot", paneTitle: "Live 2" })?.id,
+    "cop-live-2"
+  );
 });
 
 test("summarizeTools aggregates duplicate tool calls", () => {

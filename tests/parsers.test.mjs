@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseOmpSession } from "../mods/coco/parsers/omp.js";
 import { parseCopilotEvents, parseWorkspaceYaml } from "../mods/coco/parsers/copilot.js";
 import { discoverSessionsForCwd, loadSessionThread } from "../mods/coco/loader.js";
-import { selectBestSession } from "../mods/coco/sessions.js";
+import { selectActiveSession } from "../mods/coco/sessions.js";
 
 test("parseOmpSession follows active branch, merges assistant turns, and ignores partial trailing line", () => {
   const lines = [
@@ -123,11 +123,10 @@ test("parseWorkspaceYaml and parseCopilotEvents handle verbatim Windows paths an
   assert.equal(truncatedWrapper.title, "Show talking threads");
 });
 
-test("discoverSessionsForCwd enforces directional containment and discovers older resumed OMP sessions", async () => {
+test("discoverSessionsForCwd scopes I/O by active provider and enforces directional containment", async () => {
   const files = new Map();
   const ompDirFiles = [];
 
-  // Create 15 OMP sessions where the oldest created file was resumed most recently
   for (let i = 1; i <= 15; i += 1) {
     const day = String(i).padStart(2, "0");
     const fname = `2026-12-${day}T01-00-00-000Z_omp${i}.jsonl`;
@@ -137,6 +136,7 @@ test("discoverSessionsForCwd enforces directional containment and discovers olde
       `/home/u/.omp/agent/sessions/--q--study-demo--/${fname}`,
       [
         JSON.stringify({ type: "session", id: `omp${i}`, cwd: "Q:\\study\\demo", timestamp: `2026-12-${day}T01:00:00Z` }),
+        JSON.stringify({ type: "title", title: `Session Title ${i}`, updatedAt }),
         JSON.stringify({ type: "message", id: `m${i}`, parentId: null, timestamp: updatedAt, message: { role: "user", content: [{ type: "text", text: `Hi OMP ${i}` }] } })
       ].join("\n")
     );
@@ -155,35 +155,47 @@ test("discoverSessionsForCwd enforces directional containment and discovers olde
     ["/home/u/.omp/agent/sessions", [{ name: "--q--study-demo--", isDirectory: true }]],
     ["/home/u/.omp/agent/sessions/--q--study-demo--", ompDirFiles],
     ["/home/u/.copilot/session-state", [{ name: "cop-demo", isDirectory: true }]],
-    ["/home/u/.copilot/session-state/cop-demo", [{ name: "workspace.yaml", isDirectory: false }, { name: "events.jsonl", isDirectory: false }]]
+    ["/home/u/.copilot/session-state/cop-demo", [{ name: "workspace.yaml", isDirectory: false }, { name: "events.jsonl", isDirectory: false }, { name: "inuse.999.lock", isDirectory: false }]]
   ]);
 
+  const touchedPaths = [];
   const fsAdapter = {
     async readFile(p) {
+      touchedPaths.push(p);
       return files.get(p) ?? null;
     },
     async readdir(p) {
+      touchedPaths.push(p);
       return (dirs.get(p) || []).map((e) => e.name);
     },
     async readdirWithTypes(p) {
+      touchedPaths.push(p);
       return dirs.get(p) || [];
     }
   };
 
-  // Older OMP session (omp1) created first but resumed last is discovered and ranked first
-  const demoSessions = await discoverSessionsForCwd("Q:\\study\\demo", "/home/u", fsAdapter);
-  assert.equal(demoSessions.length, 16);
-  const bestOmp = selectBestSession(demoSessions, { preferredProvider: "omp" });
-  assert.equal(bestOmp.id, "omp1");
-  const ompThread = await loadSessionThread(bestOmp, fsAdapter);
+  // Null provider performs zero filesystem I/O
+  const none = await discoverSessionsForCwd("Q:\\study\\demo", "/home/u", fsAdapter, null);
+  assert.equal(none.length, 0);
+  assert.equal(touchedPaths.length, 0);
+
+  // OMP provider accesses only .omp store and finds older resumed session by title
+  const ompSessions = await discoverSessionsForCwd("Q:\\study\\demo", "/home/u", fsAdapter, "omp");
+  assert.equal(ompSessions.length, 15);
+  assert.equal(touchedPaths.some((p) => p.includes(".copilot")), false);
+  const matchedOmp = selectActiveSession(ompSessions, { provider: "omp", paneTitle: "Session Title 1" });
+  assert.equal(matchedOmp.id, "omp1");
+  const ompThread = await loadSessionThread(matchedOmp, fsAdapter);
   assert.equal(ompThread.messages[0].text, "Hi OMP 1");
 
-  // Focusing a subdirectory of Q:\study\demo still matches the Copilot session
-  const subSessions = await discoverSessionsForCwd("Q:\\study\\demo\\src", "/home/u", fsAdapter);
+  // Copilot provider accesses only .copilot store
+  touchedPaths.length = 0;
+  const subSessions = await discoverSessionsForCwd("Q:\\study\\demo\\src", "/home/u", fsAdapter, "copilot");
   assert.equal(subSessions.length, 1);
   assert.equal(subSessions[0].id, "cop-demo");
+  assert.equal(touchedPaths.some((p) => p.includes(".omp")), false);
 
-  // Focusing parent directory Q:\study must NOT match child project Q:\study\demo
-  const parentSessions = await discoverSessionsForCwd("Q:\\study", "/home/u", fsAdapter);
+  // Focusing parent directory Q:\study must NOT match child project Q:\study\demo even with git_root: Q:\study
+  const parentSessions = await discoverSessionsForCwd("Q:\\study", "/home/u", fsAdapter, "copilot");
   assert.equal(parentSessions.length, 0);
 });
