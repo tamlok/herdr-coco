@@ -1,20 +1,98 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { patchMainLayout, patchSheetTabsSource, resolveHerdrHome } from "../scripts/install.mjs";
+import {
+  TOGGLE_PANEL_ACTION,
+  detectHerdrPrefix,
+  patchKeysJson,
+  patchMainLayout,
+  patchSheetTabsSource,
+  resolveHerdrHome
+} from "../scripts/install.mjs";
 
 test("resolveHerdrHome prefers HERDR_APP_HOME and falls back to ~/.config/herdr-app", () => {
   assert.equal(resolveHerdrHome({ HERDR_APP_HOME: "C:\\herdr\\data" }, "C:\\Users\\u"), "C:\\herdr\\data");
   assert.equal(resolveHerdrHome({}, "/home/u"), path.join("/home/u", ".config", "herdr-app"));
 });
 
-test("patchSheetTabsSource replaces Files/Changes buttons with always-visible single toggle and per-space tab memory", () => {
+test("detectHerdrPrefix detects Herdr prefix from terminal passthrough, sidebar/help chords, or fallback", () => {
+  assert.equal(
+    detectHerdrPrefix({
+      terminal: { "ctrl-b ctrl-b": "terminal.send_key:ctrl-b" },
+      global: { "ctrl-g b": "layout.toggle:sidebar" }
+    }),
+    "ctrl-b"
+  );
+  assert.equal(
+    detectHerdrPrefix({ global: { "ctrl-g t": "tab.new", "ctrl-g n": "tab.next", "ctrl-a b": "layout.toggle:sidebar" } }),
+    "ctrl-a"
+  );
+  assert.equal(
+    detectHerdrPrefix({ global: { "ctrl-g t": "tab.new", "ctrl-g n": "tab.next", "ctrl-a ?": "app.help" } }),
+    "ctrl-a"
+  );
+  assert.equal(detectHerdrPrefix({ global: { "ctrl-b t": "tab.new", "ctrl-b n": "tab.next" } }), "ctrl-b");
+  assert.equal(detectHerdrPrefix({ global: {} }), "ctrl-g");
+});
+
+test("patchKeysJson binds prefix+r in layout:main-coco and respects global/layout conflicts", () => {
+  const fresh = patchKeysJson({ global: { "ctrl-g b": "layout.toggle:sidebar" } });
+  assert.equal(fresh.added, true);
+  assert.equal(fresh.toggleKey, "ctrl-g r");
+  assert.equal(fresh.keys["layout:main-coco"]["ctrl-g r"], TOGGLE_PANEL_ACTION);
+
+  // Idempotent when already bound to toggle_panel
+  const again = patchKeysJson(fresh.keys);
+  assert.equal(again.added, false);
+  assert.equal(again.conflict, null);
+
+  // Does not overwrite an existing global binding by default
+  const globalConflict = patchKeysJson({
+    global: { "ctrl-g b": "layout.toggle:sidebar", "ctrl-g r": "tab.rename" }
+  });
+  assert.equal(globalConflict.added, false);
+  assert.equal(globalConflict.conflict, "global");
+  assert.equal(globalConflict.keys["layout:main-coco"], undefined);
+
+  // Preserves an existing layout:main-coco binding to a different action
+  const layoutConflict = patchKeysJson({
+    global: { "ctrl-g b": "layout.toggle:sidebar" },
+    "layout:main-coco": { "ctrl-g r": "pane.rename" }
+  });
+  assert.equal(layoutConflict.added, false);
+  assert.equal(layoutConflict.conflict, "layout:main-coco");
+  assert.equal(layoutConflict.keys["layout:main-coco"]["ctrl-g r"], "pane.rename");
+
+  // Explicit override key binds under layout:main-coco even if occupied in global
+  const custom = patchKeysJson(
+    { global: { "ctrl-g b": "layout.toggle:sidebar", "ctrl-shift-r": "tab.rename" } },
+    { toggleKey: "ctrl-shift-r" }
+  );
+  assert.equal(custom.added, true);
+  assert.equal(custom.toggleKey, "ctrl-shift-r");
+  assert.equal(custom.keys["layout:main-coco"]["ctrl-shift-r"], TOGGLE_PANEL_ACTION);
+  assert.equal(custom.keys.global["ctrl-shift-r"], "tab.rename");
+
+  // Rejects malformed non-object layout:main-coco section instead of overwriting it
+  assert.throws(
+    () => patchKeysJson({ global: {}, "layout:main-coco": ["bad"] }),
+    /layout:main-coco.*JSON object/
+  );
+});
+
+test("patchSheetTabsSource wires toggleCurrentPanel for both button click and nextCommand", () => {
   const sample = [
+    'import { spaces, panes, checking, run, layout } from "herdr";',
     "function savedPanels() {",
     "  return {};",
     "}",
+    "this.edges = { left: [], right: [] };",
     "if (checking() || panels[space] === value) return;",
     'localStorage.setItem("panels", JSON.stringify({ ...panels, [space]: value }));',
+    "choosePanel(space, value, cx) {",
+    "  if (space) this.savePanel(space.id, value);",
+    "  this.showPanel(value, cx);",
+    "}",
     'const foot = side => svg(`mods/sheet-tabs/foot-${side}.svg`);',
     'openOverlay({ mod: "sheet-tabs", kind: "popup" });',
     'const enabled = shared("workspace.panels") ?? ["files", "changes"];',
@@ -29,6 +107,11 @@ test("patchSheetTabsSource replaces Files/Changes buttons with always-visible si
   assert.equal(patched.includes("mods/sheet-tabs/"), false);
   assert.equal(patched.includes("mods/coco-tabs/foot-"), true);
   assert.equal(patched.includes('mod: "coco-tabs"'), true);
+  assert.equal(patched.includes("nextCommand"), true);
+  assert.equal(patched.includes('cmd === "toggle_panel"'), true);
+  assert.equal(patched.includes("toggleCurrentPanel(cx)"), true);
+  assert.equal(patched.includes('panelButton("files"'), false);
+  assert.equal(patched.includes('panelButton("changes"'), false);
   assert.equal(patched.includes("const panelIcons = enabled.length > 0;"), true);
   assert.equal(patched.includes('id("panel-toggle")'), true);
   assert.equal(patched.includes("savedLastPanels()"), true);
@@ -39,7 +122,7 @@ test("patchSheetTabsSource replaces Files/Changes buttons with always-visible si
 });
 
 test("patchSheetTabsSource throws when required upstream anchors are missing", () => {
-  assert.throws(() => patchSheetTabsSource("const x = 1;"), /savedPanels/);
+  assert.throws(() => patchSheetTabsSource("const x = 1;"), /herdr import/);
 });
 
 test("patchMainLayout adds panel-tabs above panel-body and coco inside panel-body idempotently", () => {

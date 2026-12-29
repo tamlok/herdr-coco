@@ -43,7 +43,7 @@ Run the cross-platform installer (uses `HERDR_APP_HOME` if set, otherwise `~/.co
 npm run deploy
 ```
 
-This installs `mods/coco` and `mods/coco-panel`, builds `mods/coco-tabs` from Herdr's shipped `sheet-tabs` with a single top-right side-panel toggle button, writes `layouts/main-coco.json` with `panel-tabs` above `panel-body` (`files`, `changes`, `coco`), validates all three mods with `herdr-app check`, and switches the running Herdr window to `main-coco`.
+This installs `mods/coco` and `mods/coco-panel`, builds `mods/coco-tabs` from Herdr's shipped `sheet-tabs` with a single top-right side-panel toggle button, writes `layouts/main-coco.json` with `panel-tabs` above `panel-body` (`files`, `changes`, `coco`), adds `prefix+r` (auto-detected from Herdr's prefix in `keys.json`, defaulting to `ctrl-g r`) -> `coco-tabs.toggle_panel` under `layout:main-coco` unless already bound in `global` or `layout:main-coco` (override with `COCO_TOGGLE_KEY`), validates all three mods with `herdr-app check`, and switches the running Herdr window to `main-coco`.
 
 ### Manual Mod-Only Copy
 
@@ -86,7 +86,7 @@ npm run deploy  # install mods/coco, coco-panel, coco-tabs, and main-coco into H
 When testing in a running Herdr window, verify:
 
 1. Exactly **one** toggle button appears at the top right (including on narrow windows) with a **Toggle side panel** tooltip.
-2. Clicking the top-right toggle opens and closes the right-side panel, preserving the space's previously selected tab when reopened (even after switching spaces and selecting a different tab in another space).
+2. Clicking the top-right toggle or pressing Herdr's **`prefix+r`** (default `ctrl-g r` in `main-coco`) opens and closes the right-side panel interoperably, preserving the space's previously selected tab when reopened (even after switching spaces and selecting a different tab in another space).
 3. Inside the side panel, the top horizontal icon-only tab bar switches cleanly among **Files**, **Changes**, and **Coco** with active highlighting and matching content below.
 4. **Open Coco** does not appear in the command palette.
 5. Focus an OMP pane and a Copilot TUI pane (including two panes in the same workspace) and confirm the Coco tab shows only the focused pane's active session with live updates, Markdown rendering, selectable text, and tool badges.
