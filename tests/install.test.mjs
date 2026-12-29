@@ -8,7 +8,7 @@ test("resolveHerdrHome prefers HERDR_APP_HOME and falls back to ~/.config/herdr-
   assert.equal(resolveHerdrHome({}, "/home/u"), path.join("/home/u", ".config", "herdr-app"));
 });
 
-test("patchSheetTabsSource adds icon-only Coco button and rewrites sheet-tabs asset refs", () => {
+test("patchSheetTabsSource adds Coco panelButton and rewrites sheet-tabs asset refs", () => {
   const sample = [
     'const foot = side => svg(`mods/sheet-tabs/foot-${side}.svg`);',
     'openOverlay({ mod: "sheet-tabs", kind: "popup" });',
@@ -24,9 +24,8 @@ test("patchSheetTabsSource adds icon-only Coco button and rewrites sheet-tabs as
   assert.equal(patched.includes("mods/coco-tabs/foot-"), true);
   assert.equal(patched.includes('mod: "coco-tabs"'), true);
   assert.equal(patched.includes('basePanels.includes("coco")'), true);
-  assert.equal(patched.includes('id("panel-coco")'), true);
-  assert.equal(patched.includes('svg("mods/coco/icon.svg").size(14)'), true);
-  assert.equal(patched.includes('this.choosePanel(space, cocoOn ? null : "coco", cx)'), true);
+  assert.equal(patched.includes('(enabled.includes("coco") ? 64 : 0)'), true);
+  assert.equal(patched.includes('panelButton("coco", "Coco", "mods/coco/icon.svg")'), true);
 });
 
 test("patchMainLayout switches tabs to coco-tabs and adds coco block to panel-body idempotently", () => {

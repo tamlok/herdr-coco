@@ -4,7 +4,7 @@ A Herdr mod that shapes a real co-worker/co-learner/co-friend
 ## Features
 
 - **Chat-like talking threads side panel** (`mods/coco/`) showing the active session's conversation turns for the currently focused pane, with Markdown rendering and compact tool-call badges.
-- **Top-right icon-only toggle**: integrates beside **Files** and **Changes** via a cloned `coco-tabs` tab bar and `main-coco` layout.
+- **Top-right panel toggle**: integrates beside **Files** and **Changes** via a cloned `coco-tabs` tab bar and `main-coco` layout, showing icon + label when space allows and collapsing to icon-only on narrow windows just like the built-in panels.
 - **OMP & GitHub Copilot TUI support**: detects whether the focused pane is running OMP or Copilot, matches its active session from `~/.omp/agent/sessions/` or `~/.copilot/session-state/`, and updates live via folder watching.
 
 ## Repository Layout
@@ -37,7 +37,7 @@ Run the cross-platform installer (uses `HERDR_APP_HOME` if set, otherwise `~/.co
 npm run deploy
 ```
 
-This copies `mods/coco`, builds `mods/coco-tabs` from Herdr's shipped `sheet-tabs` with an icon-only **Coco** toggle button beside **Files** and **Changes**, writes `layouts/main-coco.json` with `coco` in `panel-body`, validates both mods with `herdr-app check`, and switches the running Herdr window to `main-coco`.
+This copies `mods/coco`, builds `mods/coco-tabs` from Herdr's shipped `sheet-tabs` with a **Coco** toggle button beside **Files** and **Changes** (matching built-in panel button behavior), writes `layouts/main-coco.json` with `coco` in `panel-body`, validates both mods with `herdr-app check`, and switches the running Herdr window to `main-coco`.
 
 ### Manual Mod-Only Copy
 
@@ -72,7 +72,7 @@ npm run deploy  # install mods/coco, coco-tabs, and main-coco into Herdr
 
 When testing in a running Herdr window, verify:
 
-1. The icon-only **Coco** button appears at the top right beside **Files** and **Changes** with a **Coco** tooltip.
+1. The **Coco** toggle button appears at the top right beside **Files** and **Changes**, showing icon + label when wide and collapsing to icon-only with a **Coco** tooltip when narrow.
 2. Clicking **Coco** opens the right-side panel; clicking it again hides the panel.
 3. Switching among **Files**, **Changes**, and **Coco** selects the corresponding panel, and switching spaces restores the expected panel selection.
 4. **Open Coco** does not appear in the command palette.

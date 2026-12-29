@@ -27,7 +27,7 @@ export function patchSheetTabsSource(source) {
   if (panelWidthsPattern.test(out)) {
     out = out.replace(
       panelWidthsPattern,
-      'const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + 32;'
+      'const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + (enabled.includes("coco") ? 64 : 0);'
     );
   }
 
@@ -48,15 +48,7 @@ export function patchSheetTabsSource(source) {
 
   const cocoBtnCode = [
     '.when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))',
-    '        .when(panelIcons, el => {',
-    '          const cocoOn = panel && !panel.hidden && body?.active === "coco";',
-    '          return el.child(div().id("panel-coco").size(28).flex_none().flex().items_center().justify_center().rounded(7)',
-    '            .accessibility_label("Coco").tooltip("Coco")',
-    '            .when(cocoOn, b => b.bg(t.selected)).text_color(cocoOn ? t.foreground : t.muted)',
-    '            .hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)',
-    '            .on_click((_e, cx) => this.choosePanel(space, cocoOn ? null : "coco", cx))',
-    '            .child(svg("mods/coco/icon.svg").size(14)));',
-    '        })'
+    '        .when(panelIcons && enabled.includes("coco"), el => el.child(panelButton("coco", "Coco", "mods/coco/icon.svg")))'
   ].join("\n");
 
   out = out.replace(changesBtnPattern, cocoBtnCode);
