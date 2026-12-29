@@ -6,6 +6,8 @@ import {
   detectHerdrPrefix,
   patchKeysJson,
   patchMainLayout,
+  patchSheetSideAgentsSource,
+  patchSheetSideMainSource,
   patchSheetTabsSource,
   resolveHerdrHome
 } from "../scripts/install.mjs";
@@ -125,11 +127,68 @@ test("patchSheetTabsSource throws when required upstream anchors are missing", (
   assert.throws(() => patchSheetTabsSource("const x = 1;"), /herdr import/);
 });
 
-test("patchMainLayout adds panel-tabs above panel-body and coco inside panel-body idempotently", () => {
+test("patchSheetSideAgentsSource and patchSheetSideMainSource wire pinned session recovery", () => {
+  const sampleAgents = [
+    'import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";',
+    "export class AgentList {",
+    "  constructor(cx, persist) {",
+    "    this.restoringPins = new Set();",
+    "  }",
+    "  writePin(address, pinned, cx) {",
+    "    const request = { pinned, accepted: false, visible: true };",
+    "  }",
+    "  rows(t, rail) {",
+    "    const listed = new Map(list.map(a => [a.address, a.status]));",
+    '    if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)',
+    "      .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))",
+    '      .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))',
+    "      .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))",
+    "      .child(mark(t, a.status, true))));",
+    '    const groups = pinned.length ? [{ id: "pinned", label: "Pinned", members: pinned }] : [];',
+    "    return groups.flatMap(({ id, label, members, state }) => {",
+    "      const header = h_flex().when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length))));",
+    "      return [header, ...(open ? members.flatMap(({ agent: a }) => {",
+    "        const kids = helpers.get(a.address);",
+    '        const forced = kids.some(k => k.status === "blocked");',
+    "        // Until the person chooses, the layout's option decides; a helper that needs you always shows.",
+    '        const folded = (choices[a.address] ?? layoutOptions().helpers === "folded") && !forced;',
+    "        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced),",
+    "          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];",
+    "      }) : [])];",
+    "    });",
+    "  }",
+    "}"
+  ].join("\n");
+
+  const patchedAgents = patchSheetSideAgentsSource(sampleAgents);
+  assert.match(patchedAgents, /from "\.\/coco\/pinned-sessions\.js"/);
+  assert.match(patchedAgents, /this\.syncPinnedSessions\(list, all, paneList, spaceList\)/);
+  assert.match(patchedAgents, /this\.sessionRow\(t, record, false\)/);
+  assert.match(patchedAgents, /this\.sessionRow\(t, record, true\)/);
+  assert.match(patchedAgents, /run\("tab\.new", args\)/);
+  assert.throws(() => patchSheetSideAgentsSource("const x = 1;"), /sheet-side\/agents\.js/);
+
+  const sampleMain = '.when(!narrow && agents().length === 0, el => el.child("empty"))';
+  const patchedMain = patchSheetSideMainSource(sampleMain);
+  assert.match(patchedMain, /this\.agents\.offlineSessionCount\(\) === 0/);
+  assert.throws(() => patchSheetSideMainSource("const x = 1;"), /sheet-side\/main\.js/);
+});
+
+test("patchMainLayout rewires tabs and agents block only, adds panel-tabs and coco idempotently", () => {
   const layout = {
     id: "root",
     type: "row",
     children: [
+      {
+        id: "sidebar",
+        type: "column",
+        children: [
+          { id: "sidebar-top", type: "block", content: { mod: "sheet-side", props: { part: "top" } } },
+          { id: "spaces", type: "block", content: { mod: "sheet-side", props: { part: "spaces" } } },
+          { id: "agents", type: "block", content: { mod: "sheet-side", props: { part: "agents" } } },
+          { id: "sidebar-footer", type: "block", content: { mod: "sheet-side", props: { part: "foot" } } }
+        ]
+      },
       { id: "tabs", type: "block", content: { mod: "sheet-tabs" } },
       {
         id: "panel",
@@ -151,8 +210,14 @@ test("patchMainLayout adds panel-tabs above panel-body and coco inside panel-bod
   };
 
   const once = patchMainLayout(layout);
-  assert.equal(once.children[0].content.mod, "coco-tabs");
-  const panel = once.children[1];
+  const sidebar = once.children[0];
+  assert.equal(sidebar.children[0].content.mod, "sheet-side");
+  assert.equal(sidebar.children[1].content.mod, "sheet-side");
+  assert.equal(sidebar.children[2].content.mod, "coco-side");
+  assert.equal(sidebar.children[3].content.mod, "sheet-side");
+  assert.equal(once.children[1].content.mod, "coco-tabs");
+
+  const panel = once.children[2];
   assert.equal(panel.children.length, 2);
   assert.equal(panel.children[0].id, "panel-tabs");
   assert.equal(panel.children[0].content.mod, "coco-panel");
@@ -169,16 +234,29 @@ test("patchMainLayout adds panel-tabs above panel-body and coco inside panel-bod
   });
 
   const twice = patchMainLayout(once);
-  assert.equal(twice.children[1].children.length, 2);
-  assert.equal(twice.children[1].children[1].children.length, 3);
+  assert.equal(twice.children[0].children[2].content.mod, "coco-side");
+  assert.equal(twice.children[2].children.length, 2);
+  assert.equal(twice.children[2].children[1].children.length, 3);
 });
 
-test("patchMainLayout throws when panel column or panel-body stack types/relationship are invalid", () => {
+test("patchMainLayout throws when required nodes or types are missing/invalid", () => {
   assert.throws(
     () =>
       patchMainLayout({
         id: "root",
         children: [
+          { id: "tabs", content: { mod: "sheet-tabs" } },
+          { id: "panel", type: "column", children: [{ id: "panel-body", type: "stack", children: [] }] }
+        ]
+      }),
+    /"agents" sheet-side/
+  );
+  assert.throws(
+    () =>
+      patchMainLayout({
+        id: "root",
+        children: [
+          { id: "agents", content: { mod: "sheet-side", props: { part: "agents" } } },
           { id: "tabs", content: { mod: "sheet-tabs" } },
           { id: "panel", type: "row", children: [{ id: "panel-body", type: "stack", children: [] }] }
         ]
@@ -190,6 +268,7 @@ test("patchMainLayout throws when panel column or panel-body stack types/relatio
       patchMainLayout({
         id: "root",
         children: [
+          { id: "agents", content: { mod: "sheet-side", props: { part: "agents" } } },
           { id: "tabs", content: { mod: "sheet-tabs" } },
           { id: "panel", type: "column", children: [{ id: "panel-body", type: "column", children: [] }] }
         ]

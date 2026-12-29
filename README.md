@@ -6,6 +6,7 @@ A Herdr mod that shapes a real co-worker/co-learner/co-friend
 - **Unified side panel infrastructure** (`mods/coco-panel/` + `main-coco` layout): a single top-right toggle button opens/closes the right-side panel, which contains a horizontal **icon-only tab bar** at the top to switch between **Files**, **Changes**, **Coco**, and any additional panels added to `panel-body`.
 - **Chat-like talking threads panel** (`mods/coco/`): shows the active session's conversation turns for the currently focused pane, with Markdown rendering and compact tool-call badges.
 - **OMP & GitHub Copilot TUI support**: detects whether the focused pane is running OMP or Copilot, matches its active session from `~/.omp/agent/sessions/` or `~/.copilot/session-state/`, and updates live via folder watching.
+- **Pinned agent session recovery** (`mods/coco/pinned-sessions.js` + `coco-side`): pinned OMP and Copilot agents stay in the Agents panel's **Pinned** section as **Session** items after `/exit`. Clicking a Session item opens a new terminal tab in the current workspace and resumes that session (preferring the session's recorded workspace CWD when it exists, otherwise falling back to the current workspace).
 
 ## Repository Layout
 
@@ -17,6 +18,7 @@ mods/
     main.js              GPUI chat panel view and live Herdr runtime wiring
     sessions.js          Active-pane provider detection and session matching
     loader.js            Provider-scoped session discovery and thread loading
+    pinned-sessions.js   Pinned agent session persistence and recovery helpers
     parsers/
       omp.js             OMP JSONL session parser
       copilot.js         Copilot workspace.yaml + events.jsonl parser
@@ -26,11 +28,12 @@ mods/
     panels.js            Pure stack lookup and panel tab resolution helpers
     main.js              Horizontal icon-only panel switcher tab bar
 scripts/
-  install.mjs            Cross-platform installer for coco, coco-panel, coco-tabs, and main-coco layout
+  install.mjs            Cross-platform installer for coco, coco-panel, coco-tabs, coco-side, and main-coco layout
 tests/
-  install.test.mjs       Unit tests for layout and tab-bar patching
+  install.test.mjs       Unit tests for layout, tab-bar, and sidebar agents patching
   panel.test.mjs         Unit tests for side panel tab resolution
   parsers.test.mjs       Unit tests for OMP/Copilot parsers and provider-scoped loader
+  pinned-sessions.test.mjs Unit tests for pinned session persistence, CWD resolution, and recovery
   sessions.test.mjs      Unit tests for active-pane detection and no-match policy
 package.json             Validation, test, and deploy scripts
 ```
@@ -43,7 +46,7 @@ Run the cross-platform installer (uses `HERDR_APP_HOME` if set, otherwise `~/.co
 npm run deploy
 ```
 
-This installs `mods/coco` and `mods/coco-panel`, builds `mods/coco-tabs` from Herdr's shipped `sheet-tabs` with a single top-right side-panel toggle button, writes `layouts/main-coco.json` with `panel-tabs` above `panel-body` (`files`, `changes`, `coco`), adds `prefix+r` (auto-detected from Herdr's prefix in `keys.json`, defaulting to `ctrl-g r`) -> `coco-tabs.toggle_panel` under `layout:main-coco` unless already bound in `global` or `layout:main-coco` (override with `COCO_TOGGLE_KEY`), validates all three mods with `herdr-app check`, and switches the running Herdr window to `main-coco`.
+This installs `mods/coco` and `mods/coco-panel`, builds `mods/coco-tabs` from Herdr's shipped `sheet-tabs` with a single top-right side-panel toggle button, builds `mods/coco-side` from Herdr's shipped `sheet-side` with pinned session recovery for the Agents panel, writes `layouts/main-coco.json` with `panel-tabs` above `panel-body` (`files`, `changes`, `coco`), adds `prefix+r` (auto-detected from Herdr's prefix in `keys.json`, defaulting to `ctrl-g r`) -> `coco-tabs.toggle_panel` under `layout:main-coco` unless already bound in `global` or `layout:main-coco` (override with `COCO_TOGGLE_KEY`), validates all four mods with `herdr-app check`, and switches the running Herdr window to `main-coco`.
 
 ### Manual Mod-Only Copy
 
@@ -78,7 +81,7 @@ Add a new panel entry to `DEFAULT_PANELS` in `mods/coco-panel/panels.js` and add
 ```sh
 npm run check   # validate mods/coco and mods/coco-panel with herdr-app check
 npm test        # run unit tests with node --test
-npm run deploy  # install mods/coco, coco-panel, coco-tabs, and main-coco into Herdr
+npm run deploy  # install mods/coco, coco-panel, coco-tabs, coco-side, and main-coco into Herdr
 ```
 
 ### Manual Herdr QA Checklist
@@ -92,3 +95,4 @@ When testing in a running Herdr window, verify:
 5. Focus an OMP pane and a Copilot TUI pane (including two panes in the same workspace) and confirm the Coco tab shows only the focused pane's active session with live updates, Markdown rendering, selectable text, and tool badges.
 6. Focus a plain shell pane (e.g., PowerShell) and confirm the previous conversation clears and shows the empty state.
 7. Scroll through a long conversation and verify behavior when no matching session exists.
+8. Pin an OMP or Copilot agent in the Agents panel, run `/exit`, verify it stays under **Pinned** with a **Session** badge, click it to open a new terminal tab in the current workspace resuming that session (using its recorded workspace CWD when available), and verify hovering reveals **Unpin session**.

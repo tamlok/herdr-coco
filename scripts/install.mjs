@@ -11,9 +11,9 @@ export function resolveHerdrHome(env = process.env, homeDir = os.homedir()) {
   return env.HERDR_APP_HOME || path.join(homeDir, ".config", "herdr-app");
 }
 
-function replaceRequired(source, pattern, replacement, label) {
+function replaceRequired(source, pattern, replacement, label, fileLabel = "sheet-tabs/main.js") {
   if (!pattern.test(source)) {
-    throw new Error(`Could not locate ${label} in sheet-tabs/main.js`);
+    throw new Error(`Could not locate ${label} in ${fileLabel}`);
   }
   return source.replace(pattern, replacement);
 }
@@ -238,9 +238,503 @@ function savedPanels() {`,
   return out;
 }
 
+export function patchSheetSideAgentsSource(source) {
+  const fileLabel = "sheet-side/agents.js";
+  let out = source;
+
+  out = replaceRequired(
+    out,
+    /import \{ agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions \} from "herdr";/,
+    [
+      'import * as fs from "fs/promises";',
+      'import { agents, terminals, panes, focused, spaces, hc, home, run, shared, setAgentOrder, window, layoutOptions } from "herdr";',
+      'import {',
+      '  buildProvisionalPinnedRecord,',
+      '  buildResumeTabArgs,',
+      '  createFsAdapter,',
+      '  detachPinnedSessionAddress,',
+      '  formatPinnedSessionLabels,',
+      '  getOfflinePinnedSessions,',
+      '  inspectLiveAgent,',
+      '  isRecoverablePinnedSession,',
+      '  loadPinnedSessions,',
+      '  matchRecoveringAgent,',
+      '  reconcileLoadedPinnedSessions,',
+      '  removePinnedSessionByAddress,',
+      '  removePinnedSessionByKey,',
+      '  resolvePinnedAgentSession,',
+      '  resolveRecoverySpace,',
+      '  savePinnedSessions,',
+      '  upsertPinnedSession',
+      '} from "./coco/pinned-sessions.js";'
+    ].join("\n"),
+    "herdr import",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /this\.restoringPins = new Set\(\);/,
+    [
+      "this.restoringPins = new Set();",
+      "    this.cx = cx;",
+      "    this.fsAdapter = createFsAdapter(fs);",
+      "    this.pinnedSessions = persist ? loadPinnedSessions(localStorage) : [];",
+      "    this.reconciledInitialPins = false;",
+      "    this.previouslyPinnedLive = new Set();",
+      "    this.lastLiveInfo = new Map();",
+      "    this.discoverySignatures = new Map();",
+      "    this.discoveryGen = new Map();",
+      "    this.discoveryAttempts = new Map();",
+      "    this.recovering = new Map();",
+      "    this.pendingAutoPins = new Set();",
+      "    this.eventSeq = 0;",
+      "    this.keyUnpinnedAt = new Map();"
+    ].join("\n"),
+    "AgentList constructor pin state",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /writePin\(address, pinned, cx\) \{\s*\r?\n\s*const request = \{ pinned, accepted: false, visible: true \};/,
+    [
+      "writePin(address, pinned, cx) {",
+      "    if (!pinned && this.persist) {",
+      "      this.invalidatePinnedAddress(address);",
+      "    }",
+      "    const request = { pinned, accepted: false, visible: true };"
+    ].join("\n"),
+    "writePin handler",
+    fileLabel
+  );
+
+  const pinnedSessionMethods = [
+    "  offlineSessionCount() {",
+    "    return getOfflinePinnedSessions(this.pinnedSessions, agents()).length;",
+    "  }",
+    "",
+    "  persistPinnedSessions() {",
+    "    if (this.persist) savePinnedSessions(localStorage, this.pinnedSessions);",
+    "  }",
+    "",
+    "  invalidatePinnedAddress(address) {",
+    "    const nextGen = (this.discoveryGen.get(address) ?? 0) + 1;",
+    "    this.discoveryGen.set(address, nextGen);",
+    "    this.discoverySignatures.delete(address);",
+    "    this.discoveryAttempts.delete(address);",
+    "    this.lastLiveInfo.delete(address);",
+    "    this.previouslyPinnedLive.delete(address);",
+    "    for (const item of this.pinnedSessions) {",
+    "      if (item.address === address || item.key === `addr:${address}`) {",
+    "        this.keyUnpinnedAt.set(item.key, ++this.eventSeq);",
+    "      }",
+    "    }",
+    "    const next = removePinnedSessionByAddress(this.pinnedSessions, address);",
+    "    if (next.length !== this.pinnedSessions.length) {",
+    "      this.pinnedSessions = next;",
+    "      this.persistPinnedSessions();",
+    "    }",
+    "  }",
+    "",
+    "  unpinSavedSession(record, cx) {",
+    "    this.keyUnpinnedAt.set(record.key, ++this.eventSeq);",
+    "    if (record.address) {",
+    "      const nextGen = (this.discoveryGen.get(record.address) ?? 0) + 1;",
+    "      this.discoveryGen.set(record.address, nextGen);",
+    "      this.discoverySignatures.delete(record.address);",
+    "      this.discoveryAttempts.delete(record.address);",
+    "      this.lastLiveInfo.delete(record.address);",
+    "      this.previouslyPinnedLive.delete(record.address);",
+    "    }",
+    "    this.recovering.delete(record.key);",
+    "    this.pinnedSessions = removePinnedSessionByKey(this.pinnedSessions, record.key);",
+    "    this.persistPinnedSessions();",
+    "    this.hovered = null;",
+    "    cx.notify();",
+    "  }",
+    "",
+    "  scheduleAutoPin(address) {",
+    "    if (!this.persist || this.pendingAutoPins.has(address)) return;",
+    "    this.pendingAutoPins.add(address);",
+    "    // Never call writePin (which calls cx.notify) synchronously inside render().",
+    "    this.cx.timer.after(0, innerCx => {",
+    "      this.pendingAutoPins.delete(address);",
+    "      const live = agents().find(a => a.address === address);",
+    "      if (!live || live.pinned || this.pendingPins.has(address)) return;",
+    "      this.writePin(address, true, innerCx);",
+    "    });",
+    "  }",
+    "",
+    "  isEffectivelyPinned(agent) {",
+    "    if (!agent) return false;",
+    "    const request = this.pendingPins.get(agent.address);",
+    "    if (request?.visible) return request.pinned;",
+    "    return Boolean(agent.pinned);",
+    "  }",
+    "",
+    "  schedulePinnedDiscovery(info, existingRecord, attempt = 0, postExit = false) {",
+    "    const address = info.agent.address;",
+    "    const originKey = existingRecord?.key || `addr:${address}`;",
+    "    const startedAt = ++this.eventSeq;",
+    "    let gen = null;",
+    "    if (!postExit) {",
+    "      gen = (this.discoveryGen.get(address) ?? 0) + 1;",
+    "      this.discoveryGen.set(address, gen);",
+    "      this.discoverySignatures.set(address, info.signature);",
+    "      this.discoveryAttempts.set(address, attempt + 1);",
+    "    }",
+    "    const homeDir = home();",
+    "    this.cx.spawn(async cx => {",
+    "      let resolved = null;",
+    "      try {",
+    "        resolved = await resolvePinnedAgentSession(info, homeDir, this.fsAdapter, existingRecord, Date.now(), { postExit });",
+    "      } catch {",
+    "        return;",
+    "      }",
+    "      if (!postExit && this.discoveryGen.get(address) !== gen) return;",
+    "      if ((this.keyUnpinnedAt.get(originKey) ?? 0) > startedAt) return;",
+    "      if (resolved?.key && (this.keyUnpinnedAt.get(resolved.key) ?? 0) > startedAt) return;",
+    "      if (postExit) {",
+    "        const orig = this.pinnedSessions.find(r => r.key === originKey);",
+    "        if (!orig || orig.address !== null) return;",
+    "      } else {",
+    "        // Never commit a live-policy match after the originating agent has exited or been unpinned.",
+    "        const liveAgent = agents().find(a => a.address === address);",
+    "        if (!this.isEffectivelyPinned(liveAgent)) return;",
+    "      }",
+    "      if (resolved) {",
+    "        const prevJson = JSON.stringify(this.pinnedSessions);",
+    "        this.pinnedSessions = upsertPinnedSession(this.pinnedSessions, resolved, postExit",
+    "          ? { replaceKey: originKey }",
+    "          : { replaceAddress: address, replaceKey: originKey });",
+    "        if (JSON.stringify(this.pinnedSessions) !== prevJson) {",
+    "          this.persistPinnedSessions();",
+    "          cx.notify();",
+    "        }",
+    "      }",
+    "      const delays = [1500, 4000, 10000];",
+    "      if (!postExit && !resolved?.resolved && attempt < delays.length) {",
+    "        cx.timer.after(delays[attempt], innerCx => {",
+    "          if (this.discoveryGen.get(address) !== gen) return;",
+    "          const liveList = agents();",
+    "          const stillLive = liveList.find(a => a.address === address);",
+    "          if (!this.isEffectivelyPinned(stillLive)) return;",
+    "          const freshInfo = inspectLiveAgent(stillLive, panes(), terminals(), liveList, spaces());",
+    "          if (!freshInfo) return;",
+    "          const current = this.pinnedSessions.find(r => r.address === address) ?? null;",
+    "          if (current?.resolved) return;",
+    "          this.schedulePinnedDiscovery(freshInfo, current, attempt + 1, false);",
+    "          innerCx.notify();",
+    "        });",
+    "      }",
+    "    });",
+    "  }",
+    "",
+    "  syncPinnedSessions(list, all, paneList, spaceList) {",
+    "    if (!this.persist) return;",
+    "    let dirty = false;",
+    "",
+    "    if (!this.reconciledInitialPins) {",
+    "      this.reconciledInitialPins = true;",
+    "      const reconciled = reconcileLoadedPinnedSessions(this.pinnedSessions, list);",
+    "      if (JSON.stringify(reconciled) !== JSON.stringify(this.pinnedSessions)) {",
+    "        this.pinnedSessions = reconciled;",
+    "        dirty = true;",
+    "      }",
+    "    }",
+    "",
+    "    for (const [key, state] of [...this.recovering.entries()]) {",
+    "      const record = this.pinnedSessions.find(r => r.key === key);",
+    "      if (!record) {",
+    "        this.recovering.delete(key);",
+    "        continue;",
+    "      }",
+    "      const matched = matchRecoveringAgent(record, {",
+    "        existingAddresses: state.existingAddresses,",
+    "        liveAgents: list,",
+    "        paneList,",
+    "        terminalList: all,",
+    "        spaceList",
+    "      });",
+    "      if (matched) {",
+    "        this.recovering.delete(key);",
+    "        this.pinnedSessions = upsertPinnedSession(this.pinnedSessions, {",
+    "          ...record,",
+    "          address: matched.address,",
+    "          spaceName: matched.space_name || record.spaceName,",
+    "          updatedAt: Date.now()",
+    "        });",
+    "        dirty = true;",
+    "        if (!matched.pinned && !this.pendingPins.has(matched.address)) {",
+    "          this.scheduleAutoPin(matched.address);",
+    "        }",
+    "      }",
+    "    }",
+    "",
+    "    const liveByAddr = new Map(list.map(a => [a.address, a]));",
+    "    for (const addr of [...this.previouslyPinnedLive]) {",
+    "      const live = liveByAddr.get(addr);",
+    "      if (!live) {",
+    "        // Agent exited: invalidate any in-flight live-policy discovery first, detach",
+    "        // resolved records from terminal address, and run guarded post-exit discovery if needed.",
+    "        const prevInfo = this.lastLiveInfo.get(addr);",
+    "        const exitingRec = this.pinnedSessions.find(r => r.address === addr) || null;",
+    "        const nextGen = (this.discoveryGen.get(addr) ?? 0) + 1;",
+    "        this.discoveryGen.set(addr, nextGen);",
+    "        this.previouslyPinnedLive.delete(addr);",
+    "        this.discoverySignatures.delete(addr);",
+    "        this.discoveryAttempts.delete(addr);",
+    "        this.lastLiveInfo.delete(addr);",
+    "        let detachedRec = null;",
+    "        if (exitingRec) {",
+    "          const beforeKeys = new Set(this.pinnedSessions.map(r => r.key));",
+    "          this.pinnedSessions = detachPinnedSessionAddress(this.pinnedSessions, addr);",
+    "          detachedRec = exitingRec.key.startsWith(\"addr:\")",
+    "            ? this.pinnedSessions.find(r => !beforeKeys.has(r.key) && r.key.startsWith(\"detached:\")) || null",
+    "            : this.pinnedSessions.find(r => r.key === exitingRec.key) || null;",
+    "          dirty = true;",
+    "        }",
+    "        if (!exitingRec?.resolved && prevInfo) {",
+    "          this.schedulePinnedDiscovery(prevInfo, detachedRec, 0, true);",
+    "        }",
+    "      } else if (!live.pinned && !this.pendingPins.has(addr)) {",
+    "        this.invalidatePinnedAddress(addr);",
+    "      }",
+    "    }",
+    "",
+    "    for (const agent of list) {",
+    "      if (!agent.pinned) continue;",
+    "      this.previouslyPinnedLive.add(agent.address);",
+    "      const info = inspectLiveAgent(agent, paneList, all, list, spaceList);",
+    "      if (!info) continue;",
+    "      this.lastLiveInfo.set(agent.address, info);",
+    "      const existing =",
+    "        this.pinnedSessions.find(r => r.address === agent.address) ||",
+    "        (info.liveSessionId ? this.pinnedSessions.find(r => r.key === `${info.provider}:${info.liveSessionId}`) : null) ||",
+    "        null;",
+    "      const identityChanged = Boolean(",
+    "        existing && info.liveSessionId && (!existing.sessionId || info.liveSessionId.toLowerCase() !== existing.sessionId.toLowerCase())",
+    "      );",
+    "      if (!existing || identityChanged) {",
+    "        const provisional = buildProvisionalPinnedRecord(info, null);",
+    "        if (provisional) {",
+    "          this.pinnedSessions = upsertPinnedSession(this.pinnedSessions, provisional);",
+    "          dirty = true;",
+    "        }",
+    "      } else if (existing.address !== agent.address || (agent.space_name && existing.spaceName !== agent.space_name)) {",
+    "        this.pinnedSessions = upsertPinnedSession(this.pinnedSessions, {",
+    "          ...existing,",
+    "          address: agent.address,",
+    "          spaceName: agent.space_name || existing.spaceName",
+    "        });",
+    "        dirty = true;",
+    "      }",
+    "      const current = this.pinnedSessions.find(r => r.address === agent.address) || existing;",
+    "      const sigChanged = this.discoverySignatures.get(agent.address) !== info.signature;",
+    "      const unresolved = !current?.resolved && (this.discoveryAttempts.get(agent.address) ?? 0) === 0;",
+    "      if (sigChanged || unresolved) {",
+    "        this.schedulePinnedDiscovery(info, current, 0, false);",
+    "      }",
+    "    }",
+    "",
+    "    if (dirty) this.persistPinnedSessions();",
+    "  }",
+    "",
+    "  recoverSession(record, cx) {",
+    "    if (!this.persist || !isRecoverablePinnedSession(record) || this.recovering.has(record.key)) return;",
+    "    const targetSpace = resolveRecoverySpace(spaces());",
+    "    if (!targetSpace) return;",
+    "    const existingAddresses = new Set([",
+    "      ...agents().map(a => a.address),",
+    "      ...terminals().map(t => t.address)",
+    "    ]);",
+    "    const focusInfo = focused();",
+    "    const fallbackFolder = targetSpace.folder || (!spaces().find(s => s.active)?.machine ? focusInfo?.cwd || \"\" : \"\");",
+    "    const guard = { existingAddresses };",
+    "    this.recovering.set(record.key, guard);",
+    "    cx.notify();",
+    "    cx.timer.after(15000, innerCx => {",
+    "      if (this.recovering.get(record.key) === guard) {",
+    "        this.recovering.delete(record.key);",
+    "        innerCx.notify();",
+    "      }",
+    "    });",
+    "    cx.spawn(async innerCx => {",
+    "      try {",
+    "        const sessionCwdStatus = record.sessionCwd ? await this.fsAdapter.probeDir(record.sessionCwd) : \"missing\";",
+    "        const args = buildResumeTabArgs(record, {",
+    "          activeSpaceId: targetSpace.id || null,",
+    "          activeSpaceMachine: targetSpace.machine || null,",
+    "          sessionCwdStatus,",
+    "          fallbackFolder",
+    "        });",
+    "        if (this.recovering.get(record.key) !== guard) return;",
+    "        if (!args) {",
+    "          this.recovering.delete(record.key);",
+    "          innerCx.notify();",
+    "          return;",
+    "        }",
+    "        run(\"tab.new\", args);",
+    "      } catch {",
+    "        if (this.recovering.get(record.key) === guard) this.recovering.delete(record.key);",
+    "        innerCx.notify();",
+    "      }",
+    "    });",
+    "  }",
+    "",
+    "  sessionRow(t, record, rail) {",
+    "    const recoverable = isRecoverablePinnedSession(record);",
+    "    const starting = this.recovering.has(record.key);",
+    "    const { primary, detail } = formatPinnedSessionLabels(record);",
+    "    const pic = appIcon(record.program, 15, t);",
+    "    const hoverId = `session:${record.key}`;",
+    "    const tipParts = [",
+    "      recoverable ? \"Click to resume session\" : \"Session not matched before exit\",",
+    "      primary,",
+    "      detail,",
+    "      record.sessionCwd || record.displayCwd",
+    "    ].filter(Boolean);",
+    "    if (rail) {",
+    "      return h_flex().flex_none().justify_center().child(",
+    "        h_flex().id(`pinned-session-${record.key}`).w(36).h(26).px(1).gap(3)",
+    "          .rounded(6).flex_none().items_center().hover(s => s.bg(t.hover))",
+    "          .when(recoverable, el => el.cursor_pointer().on_click((_e, cx) => this.recoverSession(record, cx)))",
+    "          .tooltip(tipParts.join(\" · \"))",
+    "          .child(h_flex().flex_1().min_w(0).justify_end().child(pic ?? div().text_size(11).text_color(t.muted).child(\"S\")))",
+    "          .child(h_flex().w(14).flex_none().items_center().justify_center().child(div().size(6).rounded_full().border(1.5).border_color(t.dim)))",
+    "      );",
+    "    }",
+    "    const badgeLabel = starting ? \"Starting…\" : recoverable ? \"Session\" : \"Unmatched\";",
+    "    return h_flex().id(`pinned-session-${record.key}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()",
+    "      .hover(s => s.bg(t.hover))",
+    "      .when(recoverable, el => el.cursor_pointer().on_click((_e, cx) => this.recoverSession(record, cx)))",
+    "      .tooltip(tipParts.join(\" · \"))",
+    "      .on_hover((over, cx) => {",
+    "        if (over) this.hovered = hoverId;",
+    "        else if (this.hovered === hoverId) this.hovered = null;",
+    "        cx.notify();",
+    "      })",
+    "      .when(Boolean(pic), el => el.child(div().flex_none().opacity(0.75).child(pic)))",
+    "      .child(h_flex().flex_1().min_w(0).items_center().gap(5)",
+    "        .child(div().min_w(0).max_w(detail ? 112 : 200).truncate().text_color(t.muted).child(primary))",
+    "        .when(Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))",
+    "      .when(this.hovered === hoverId, el => el.child(",
+    "        div().id(`unpin-session-${record.key}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()",
+    "          .hover(s => s.bg(t.hover).text_color(t.foreground))",
+    "          .tooltip(\"Unpin session\")",
+    "          .on_click((_e, cx) => {",
+    "            cx.stop_propagation();",
+    "            this.unpinSavedSession(record, cx);",
+    "          })",
+    "          .child(svg(\"mods/workspace-chrome/pin-off.svg\").size(13))))",
+    "      .child(h_flex().h(18).px(6).flex_none().items_center().justify_center().rounded(5)",
+    "        .bg(t.hover).text_color(starting ? t.working : t.muted).text_size(10.5).font_medium().child(badgeLabel));",
+    "  }",
+    "",
+    "  rows(t, rail) {"
+  ].join("\n");
+
+  out = replaceRequired(
+    out,
+    /  rows\(t, rail\) \{/,
+    pinnedSessionMethods,
+    "rows(t, rail) declaration",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /const listed = new Map\(list\.map\(a => \[a\.address, a\.status\]\)\);/,
+    [
+      "const paneList = panes();",
+      "    const spaceList = spaces();",
+      "    this.syncPinnedSessions(list, all, paneList, spaceList);",
+      "    const offlineSessions = getOfflinePinnedSessions(this.pinnedSessions, list);",
+      "    const listed = new Map(list.map(a => [a.address, a.status]));"
+    ].join("\n"),
+    "rows listed map",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /if \(rail\) return ordered\.map\(\(\{ agent: a \}, i\) => h_flex\(\)\.flex_none\(\)\.justify_center\(\)\.child\(h_flex\(\)\.id\(`agent-\$\{a\.address\}`\)\.w\(36\)\.h\(26\)\.px\(1\)\.gap\(3\)\s*\r?\n\s*\.rounded\(6\)\.flex_none\(\)\.items_center\(\)\.when\(a\.focused, el => el\.bg\(t\.selected\)\)\.hover\(s => s\.bg\(t\.hover\)\)\s*\r?\n\s*\.tooltip\(`\$\{a\.space_name\} · \$\{a\.tab_name\}`\)\.on_click\(\(\) => run\("pane\.focus", \{ pane: a\.pane \}\)\)\s*\r?\n\s*\.child\(h_flex\(\)\.flex_1\(\)\.min_w\(0\)\.justify_end\(\)\.child\(appIcon\(a\.program, 15, t\) \?\? div\(\)\.text_color\(a\.focused \? t\.foreground : t\.muted\)\.child\(String\(i \+ 1\)\)\)\)\s*\r?\n\s*\.child\(mark\(t, a\.status, true\)\)\)\);/,
+    [
+      "if (rail) return [",
+      "      ...ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)",
+      "        .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))",
+      "        .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run(\"pane.focus\", { pane: a.pane }))",
+      "        .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))",
+      "        .child(mark(t, a.status, true)))),",
+      "      ...offlineSessions.map(record => this.sessionRow(t, record, true))",
+      "    ];"
+    ].join("\n"),
+    "rail return block",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /const groups = pinned\.length \? \[\{ id: "pinned", label: "Pinned", members: pinned \}\] : \[\];/,
+    'const groups = (pinned.length || offlineSessions.length) ? [{ id: "pinned", label: "Pinned", members: pinned, offlineSessions }] : [];',
+    "pinned group initialization",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /return groups\.flatMap\(\(\{ id, label, members, state \}\) => \{/,
+    "return groups.flatMap(({ id, label, members, state, offlineSessions: groupSessions = [] }) => {",
+    "groups flatMap signature",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /\.when\(byPriority \|\| !open, el => el\.child\(div\(\)\.text_color\(t\.dim\)\.child\(String\(members\.length\)\)\)\)/,
+    ".when(byPriority || !open, el => el.child(div().text_color(t.dim).child(String(members.length + groupSessions.length))))",
+    "group header member count",
+    fileLabel
+  );
+
+  out = replaceRequired(
+    out,
+    /return \[header, \.\.\.\(open \? members\.flatMap\(\(\{ agent: a \}\) => \{\s*\r?\n\s*const kids = helpers\.get\(a\.address\);\s*\r?\n\s*const forced = kids\.some\(k => k\.status === "blocked"\);\s*\r?\n\s*\/\/ Until the person chooses, the layout's option decides; a helper that needs you always shows\.\s*\r?\n\s*const folded = \(choices\[a\.address\] \?\? layoutOptions\(\)\.helpers === "folded"\) && !forced;\s*\r?\n\s*return \[this\.row\(t, a, titles\.get\(a\.address\), kids, now, byPriority, folded, forced\),\s*\r?\n\s*\.\.\.\(folded \? \[\] : kids\.map\(k => this\.subRow\(t, a\.address, k, shown, listed, byPriority\)\)\)\];\s*\r?\n\s*\}\) : \[\]\)\];/,
+    [
+      "return [header, ...(open ? [",
+      "        ...members.flatMap(({ agent: a }) => {",
+      "          const kids = helpers.get(a.address);",
+      "          const forced = kids.some(k => k.status === \"blocked\");",
+      "          // Until the person chooses, the layout's option decides; a helper that needs you always shows.",
+      "          const folded = (choices[a.address] ?? layoutOptions().helpers === \"folded\") && !forced;",
+      "          return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced),",
+      "            ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];",
+      "        }),",
+      "        ...groupSessions.map(record => this.sessionRow(t, record, false))",
+      "      ] : [])];"
+    ].join("\n"),
+    "group body rendering",
+    fileLabel
+  );
+
+  return out;
+}
+
+export function patchSheetSideMainSource(source) {
+  return replaceRequired(
+    source,
+    /\.when\(!narrow && agents\(\)\.length === 0, el =>/,
+    ".when(!narrow && agents().length === 0 && this.agents.offlineSessionCount() === 0, el =>",
+    "agents empty state guard",
+    "sheet-side/main.js"
+  );
+}
+
 export function patchMainLayout(layoutObj) {
   const cloned = structuredClone(layoutObj);
   let tabsUpdated = false;
+  let agentsUpdated = false;
   let panelNode = null;
   let panelBodyNode = null;
 
@@ -249,6 +743,15 @@ export function patchMainLayout(layoutObj) {
     if (node.id === "tabs" && node.content && typeof node.content === "object") {
       node.content.mod = "coco-tabs";
       tabsUpdated = true;
+    }
+    if (
+      node.id === "agents" &&
+      node.content &&
+      typeof node.content === "object" &&
+      (node.content.mod === "sheet-side" || node.content.mod === "coco-side")
+    ) {
+      node.content.mod = "coco-side";
+      agentsUpdated = true;
     }
     if (node.id === "panel" && Array.isArray(node.children)) {
       panelNode = node;
@@ -263,6 +766,7 @@ export function patchMainLayout(layoutObj) {
 
   visit(cloned);
   if (!tabsUpdated) throw new Error('Could not find "tabs" node in main layout');
+  if (!agentsUpdated) throw new Error('Could not find "agents" sheet-side node in main layout');
   if (!panelNode || panelNode.type !== "column") {
     throw new Error('Could not find "panel" column node in main layout');
   }
@@ -340,6 +844,8 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
   const panelDest = path.join(targetHome, "mods", "coco-panel");
   const sheetTabsSrc = path.join(targetHome, "mods", "sheet-tabs");
   const cocoTabsDest = path.join(targetHome, "mods", "coco-tabs");
+  const sheetSideSrc = path.join(targetHome, "mods", "sheet-side");
+  const cocoSideDest = path.join(targetHome, "mods", "coco-side");
   const mainLayoutPath = path.join(targetHome, "layouts", "main.json");
   const cocoLayoutPath = path.join(targetHome, "layouts", "main-coco.json");
   const keysPath = path.join(targetHome, "keys.json");
@@ -347,6 +853,12 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
   // Read and patch all upstream inputs first so a schema/JSON mismatch never clobbers a working install.
   const patchedTabsMain = patchSheetTabsSource(
     await fs.readFile(path.join(sheetTabsSrc, "main.js"), "utf8")
+  );
+  const patchedSideAgents = patchSheetSideAgentsSource(
+    await fs.readFile(path.join(sheetSideSrc, "agents.js"), "utf8")
+  );
+  const patchedSideMain = patchSheetSideMainSource(
+    await fs.readFile(path.join(sheetSideSrc, "main.js"), "utf8")
   );
   const patchedLayout = patchMainLayout(
     JSON.parse(await fs.readFile(mainLayoutPath, "utf8"))
@@ -357,6 +869,17 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
   await copyDir(panelSrc, panelDest);
   await copyDir(sheetTabsSrc, cocoTabsDest);
   await fs.writeFile(path.join(cocoTabsDest, "main.js"), patchedTabsMain, "utf8");
+
+  await copyDir(sheetSideSrc, cocoSideDest);
+  const cocoSideHelperDest = path.join(cocoSideDest, "coco");
+  await fs.mkdir(cocoSideHelperDest, { recursive: true });
+  for (const helperFile of ["sessions.js", "loader.js", "pinned-sessions.js"]) {
+    await fs.copyFile(path.join(cocoSrc, helperFile), path.join(cocoSideHelperDest, helperFile));
+  }
+  await copyDir(path.join(cocoSrc, "parsers"), path.join(cocoSideHelperDest, "parsers"));
+  await fs.writeFile(path.join(cocoSideDest, "agents.js"), patchedSideAgents, "utf8");
+  await fs.writeFile(path.join(cocoSideDest, "main.js"), patchedSideMain, "utf8");
+
   await fs.writeFile(cocoLayoutPath, `${JSON.stringify(patchedLayout, null, 2)}\n`, "utf8");
   if (keysPatch.added) {
     await fs.writeFile(keysPath, `${JSON.stringify(keysPatch.keys, null, 2)}\n`, "utf8");
@@ -365,6 +888,7 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
   execFileSync("herdr-app", ["check", cocoDest], { stdio: "inherit" });
   execFileSync("herdr-app", ["check", panelDest], { stdio: "inherit" });
   execFileSync("herdr-app", ["check", cocoTabsDest], { stdio: "inherit" });
+  execFileSync("herdr-app", ["check", cocoSideDest], { stdio: "inherit" });
 
   if (activate) {
     execFileSync("herdr-app", ["do", "layout.switch", JSON.stringify({ name: "main-coco" })], {
@@ -376,6 +900,7 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
     cocoDest,
     panelDest,
     cocoTabsDest,
+    cocoSideDest,
     cocoLayoutPath,
     keysPath,
     toggleKey: keysPatch.toggleKey,
