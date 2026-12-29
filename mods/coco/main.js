@@ -271,6 +271,7 @@ export default class Coco extends View {
   render(cx) {
     const t = theme();
     const viewProps = props() ?? {};
+    const bare = Boolean(viewProps.bare);
     const overlayId = typeof viewProps.overlay === "string" ? viewProps.overlay : null;
     const ctx = this.readLiveContext();
 
@@ -282,15 +283,15 @@ export default class Coco extends View {
     return v_flex()
       .id("coco-root")
       .size_full()
-      .bg(t.surface)
+      .bg(bare ? t.background : t.surface)
       .text_color(t.foreground)
-      .child(this.renderHeader(t, ctx, overlayId))
-      .when(this.sessions.length > 1, (el) => el.child(this.renderSessionBar(t)))
+      .child(this.renderHeader(t, ctx, overlayId, bare))
+      .when(this.sessions.length > 1, (el) => el.child(this.renderSessionBar(t, bare)))
       .when(Boolean(this.error), (el) => el.child(this.renderErrorBanner(t)))
       .child(this.renderThreadBody(t, ctx));
   }
 
-  renderHeader(t, ctx, overlayId) {
+  renderHeader(t, ctx, overlayId, bare) {
     const provider = this.thread?.provider || this.activeSession?.provider || ctx.preferredProvider;
     const title = this.thread?.title || this.activeSession?.title || "Talking Threads";
     const workspace = baseName(ctx.cwd) || "No workspace";
@@ -299,7 +300,7 @@ export default class Coco extends View {
       .px(12)
       .py(10)
       .gap(4)
-      .bg(t.chrome)
+      .bg(bare ? t.background : t.chrome)
       .border_b(1)
       .border_color(t.border)
       .child(
@@ -368,7 +369,7 @@ export default class Coco extends View {
       );
   }
 
-  renderSessionBar(t) {
+  renderSessionBar(t, bare) {
     const activeId = this.activeSession?.id || null;
     const visible = selectVisibleSessions(this.sessions, activeId, this.showAllSessions, 5);
     const hiddenCount = this.sessions.length - visible.length;
@@ -401,7 +402,7 @@ export default class Coco extends View {
       .px(10)
       .py(6)
       .gap(6)
-      .bg(t.chrome)
+      .bg(bare ? t.background : t.chrome)
       .border_b(1)
       .border_color(t.border)
       .child(

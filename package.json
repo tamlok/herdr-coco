@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "check": "herdr-app check mods/coco",
-    "test": "node --test"
+    "test": "node --test",
+    "deploy": "node scripts/install.mjs"
   }
 }
