@@ -28,6 +28,7 @@ import {
 } from "./sessions.js";
 import {
   classifyWatchBatch,
+  invalidateOmpCachePaths,
   mergePendingRefresh,
   refreshActiveSession,
   resolveQueuedRefresh
@@ -179,6 +180,7 @@ export default class Coco extends View {
               activeFilePath
             });
           } else if (kind === "rediscover") {
+            invalidateOmpCachePaths(herdrFsAdapter, changed);
             this.scheduleRefresh(cx, {
               forceScroll: false,
               urgent: false,
@@ -216,12 +218,16 @@ export default class Coco extends View {
     const changed = this.lastContextKey !== null && this.lastContextKey !== ctx.key;
     this.lastContextKey = ctx.key;
     if (changed) {
+      const prevActiveFile = this.activeSession?.filePath || null;
       this.activeSession = null;
       this.thread = null;
       this.error = null;
       this.lastThreadId = null;
       this.lastReconcileAt = 0;
       this.pendingRefresh = null;
+      if (prevActiveFile) {
+        invalidateOmpCachePaths(herdrFsAdapter, [prevActiveFile]);
+      }
       this.stopWatch();
     }
     return changed;
@@ -241,7 +247,8 @@ export default class Coco extends View {
       showLoading = false,
       forceRediscover = false,
       source = "manual",
-      activeFilePath = null
+      activeFilePath = null,
+      isContinuation = false
     } = options;
     if (!urgent && this.refreshInFlight) {
       this.pendingRefresh = mergePendingRefresh(this.pendingRefresh, {
@@ -257,11 +264,11 @@ export default class Coco extends View {
       this.pendingRefresh = null;
     }
     cx.spawn(async (cx) => {
-      await this.refreshNow(cx, { forceScroll, showLoading, forceRediscover, source });
+      await this.refreshNow(cx, { forceScroll, showLoading, forceRediscover, source, isContinuation });
     });
   }
 
-  async refreshNow(cx, { forceScroll = false, showLoading = false, forceRediscover = false, source = "manual" } = {}) {
+  async refreshNow(cx, { forceScroll = false, showLoading = false, forceRediscover = false, source = "manual", isContinuation = false } = {}) {
     const gen = ++this.loadGen;
     this.refreshInFlight = true;
 
@@ -307,28 +314,31 @@ export default class Coco extends View {
           watchActive: this.watchActive,
           now,
           lastReconcileAt: this.lastReconcileAt,
+          isContinuation,
           isCancelled: () => gen !== this.loadGen
         }
       );
       if (gen !== this.loadGen) return;
       if (result.skipped) return;
 
-      const { activeSession: chosen, thread, reconciled } = result;
+      const { activeSession: chosen, thread, reconciled, complete = true } = result;
       if (reconciled) {
         this.lastReconcileAt = now;
       }
+      const continueScanning = Boolean(!chosen && !complete);
+      const nextLoading = continueScanning;
 
       const changed =
         contextChanged ||
         !threadsEqual(this.thread, thread) ||
         chosen?.id !== this.activeSession?.id ||
         Boolean(this.error) ||
-        this.loading;
+        this.loading !== nextLoading;
 
       this.activeSession = chosen;
       this.thread = thread;
       this.error = null;
-      this.loading = false;
+      this.loading = nextLoading;
 
       this.startWatch(chosen?.watchDir || null, cx);
 
@@ -340,6 +350,12 @@ export default class Coco extends View {
         }
         this.lastThreadId = thread?.id || null;
         cx.notify();
+      }
+      if (continueScanning) {
+        cx.timer.after(150, (innerCx) => {
+          if (gen !== this.loadGen) return;
+          this.scheduleRefresh(innerCx, { forceScroll: false, urgent: false, showLoading: true, forceRediscover: false, source: "timer", isContinuation: true });
+        });
       }
     } catch (err) {
       if (gen !== this.loadGen) return;
@@ -491,7 +507,10 @@ export default class Coco extends View {
       return this.renderEmpty(
         t,
         this.loading ? "Loading active session…" : this.error ? "Could not load session" : "No matching session",
-        this.error || `Could not match the active ${providerLabel(ctx.activeProvider)} pane in ${baseName(ctx.cwd)}.`
+        this.error ||
+          (this.loading
+            ? `Scanning active ${providerLabel(ctx.activeProvider)} session in ${baseName(ctx.cwd)}…`
+            : `Could not match the active ${providerLabel(ctx.activeProvider)} pane in ${baseName(ctx.cwd)}.`)
       );
     }
 
@@ -507,7 +526,10 @@ export default class Coco extends View {
     return v_flex()
       .id("coco-thread-scroll")
       .flex_1()
+      .w_full()
+      .min_w(0)
       .overflow_y_scrollbar()
+      .overflow_x_hidden()
       .track_scroll(this.scroll)
       .p(12)
       .gap(10)
@@ -537,6 +559,8 @@ export default class Coco extends View {
 
     const card = v_flex()
       .id(`coco-msg-${idx}-${msg.id}`)
+      .w_full()
+      .min_w(0)
       .p(10)
       .gap(6)
       .rounded(8)
@@ -545,11 +569,14 @@ export default class Coco extends View {
       .bg(isUser ? t.selected : t.raised)
       .child(
         h_flex()
+          .w_full()
+          .min_w(0)
           .items_center()
           .justify_between()
           .gap(8)
           .child(
             div()
+              .min_w(0)
               .text_size(11)
               .font_semibold()
               .text_color(isUser ? t.accent : t.muted)
@@ -563,10 +590,16 @@ export default class Coco extends View {
       .when(Boolean(msg.text), (el) =>
         el.child(
           isUser
-            ? div().text_size(13).text_color(t.foreground).child(msg.text)
-            : TextView.markdown(`coco-md-${idx}-${msg.id}`, msg.text)
-                .raw_html(false)
-                .selectable(true)
+            ? div().w_full().min_w(0).whitespace_normal().text_size(13).text_color(t.foreground).child(msg.text)
+            : div()
+                .w_full()
+                .min_w(0)
+                .whitespace_normal()
+                .child(
+                  TextView.markdown(`coco-md-${idx}-${msg.id}`, msg.text)
+                    .raw_html(false)
+                    .selectable(true)
+                )
         )
       )
       .when(!msg.text && toolChips.length > 0, (el) =>
@@ -596,8 +629,9 @@ export default class Coco extends View {
 
     return h_flex()
       .w_full()
+      .min_w(0)
       .when(isUser, (el) => el.pl(20).justify_end())
       .when(!isUser, (el) => el.pr(12).justify_start())
-      .child(card.flex_1());
+      .child(card.flex_1().min_w(0));
   }
 }

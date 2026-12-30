@@ -877,3 +877,257 @@ test("post-exit discovery resolving to an already-live session key preserves the
   assert.equal(records[0].address, "t2");
   assert.equal(getOfflinePinnedSessions(records, [{ address: "t2" }]).length, 0);
 });
+
+test("inspectLiveAgent keeps signature stable across OMP spinner frames and post-exit matches pi-prefixed titles", async () => {
+  const paneList = [{ pane: "p1", terminal: "t10", cwd: "Q:/study/vnote" }];
+  const terminalList = [{ address: "t10", agent: "omp" }];
+  const spaceList = [{ id: "s1", folder: "Q:/study/vnote" }];
+
+  const a1 = { address: "t10", pane: "p1", space: "s1", app: "omp", title: "π ⠋ 󰆒 PASTE: Clarify code block paste behavior" };
+  const a2 = { address: "t10", pane: "p1", space: "s1", app: "omp", title: "π ⠙ 󰆒 PASTE: Clarify code block paste behavior" };
+  const a3 = { address: "t10", pane: "p1", space: "s1", app: "omp", title: "π > 󰆒 PASTE: Clarify code block paste behavior" };
+  const a4 = { address: "t10", pane: "p1", space: "s1", app: "omp", title: "π > 󰆒 OTHER: New task" };
+
+  const i1 = inspectLiveAgent(a1, paneList, terminalList, [a1], spaceList);
+  const i2 = inspectLiveAgent(a2, paneList, terminalList, [a2], spaceList);
+  const i3 = inspectLiveAgent(a3, paneList, terminalList, [a3], spaceList);
+  const i4 = inspectLiveAgent(a4, paneList, terminalList, [a4], spaceList);
+
+  assert.equal(i1.signature, i2.signature);
+  assert.equal(i1.signature, i3.signature);
+  assert.notEqual(i1.signature, i4.signature);
+  // Display title stays verbatim
+  assert.equal(i3.paneTitle, "π > 󰆒 PASTE: Clarify code block paste behavior");
+
+  // Post-exit exact title match succeeds even when paneTitle carries the π > prefix
+  const homeDir = "C:/Users/u";
+  const ompFile = `${homeDir}/.omp/agent/sessions/--q--study-vnote--/2026-12-31T10-59-49-954Z_paste1234.jsonl`;
+  const fakeFs = createFakeFs({
+    [ompFile]: [
+      JSON.stringify({ type: "title", title: "󰆒 PASTE: Clarify code block paste behavior" }),
+      JSON.stringify({ type: "session", id: "paste1234", cwd: "Q:/study/vnote" })
+    ].join("\n")
+  });
+  const resolved = await resolvePinnedAgentSession(i3, homeDir, fakeFs, null, 5000, { postExit: true });
+  assert.equal(resolved.sessionId, "paste1234");
+  assert.equal(resolved.resolved, true);
+});
+
+test("resolvePinnedAgentSession reports matched=false on incomplete A->B switch and rejects filename-only liveSessionId", async () => {
+  const homeDir = "C:/Users/u";
+  const dir = `${homeDir}/.omp/agent/sessions/--q--study-vnote--`;
+  const fNew = `${dir}/2026-12-31T10-00-00-000Z_sess-a.jsonl`;
+  const fMid = `${dir}/2026-12-30T15-00-00-000Z_sess-mid.jsonl`;
+  const fOld = `${dir}/2026-12-30T10-00-00-000Z_sess-b.jsonl`;
+  const fakeFs = createFakeFs({
+    [fNew]: [
+      JSON.stringify({ type: "title", title: "Session A" }),
+      JSON.stringify({ type: "session", id: "sess-a", cwd: "Q:/study/vnote" })
+    ].join("\n"),
+    [fMid]: [
+      JSON.stringify({ type: "title", title: "Unrelated Mid", pad: "x".repeat(400) }),
+      JSON.stringify({ type: "session", id: "sess-mid", cwd: "Q:/study/vnote" })
+    ].join("\n"),
+    [fOld]: [
+      JSON.stringify({ type: "title", title: "Session B" }),
+      JSON.stringify({ type: "session", id: "sess-b", cwd: "Q:/study/vnote" })
+    ].join("\n")
+  });
+  const existingResolvedA = {
+    key: "omp:sess-a",
+    address: "t10",
+    provider: "omp",
+    sessionId: "sess-a",
+    filePath: fNew,
+    sessionCwd: "Q:/study/vnote",
+    resolved: true
+  };
+  const agentB = { address: "t10", pane: "p1", space: "s1", app: "omp", title: "π > Session B" };
+  const infoB = inspectLiveAgent(
+    agentB,
+    [{ pane: "p1", terminal: "t10", cwd: "Q:/study/vnote" }],
+    [{ address: "t10", agent: "omp" }],
+    [agentB],
+    [{ id: "s1", folder: "Q:/study/vnote" }]
+  );
+
+  // Pass 1: budget stops after fNew; metaOut.matched is false and metaOut.complete is false
+  const meta1 = {};
+  await resolvePinnedAgentSession(infoB, homeDir, fakeFs, existingResolvedA, 1000, { maxScanChars: 200, metaOut: meta1 });
+  assert.equal(meta1.matched, false);
+  assert.equal(meta1.complete, false);
+
+  // Pass 2: reaches fOld and resolves Session B
+  const meta2 = {};
+  const res2 = await resolvePinnedAgentSession(infoB, homeDir, fakeFs, existingResolvedA, 2000, { maxScanChars: 200, metaOut: meta2 });
+  assert.equal(meta2.matched, true);
+  assert.equal(res2.sessionId, "sess-b");
+});
+
+test("unverified --resume filePath is not restored by upsertPinnedSession when authoritative liveSessionId arrives", () => {
+  const homeDir = "C:/Users/u";
+  const badPath = `${homeDir}/.omp/agent/sessions/--q--repo--/2026-12-31T10-00-00-000Z_target-id.jsonl`;
+  const unverified = {
+    key: "omp:target-id",
+    address: "t1",
+    provider: "omp",
+    sessionId: "target-id",
+    filePath: badPath,
+    sessionCwd: "Q:/repo",
+    resolved: false
+  };
+  const prov = buildProvisionalPinnedRecord(
+    { agent: { address: "t1" }, provider: "omp", cwd: "Q:/repo", paneTitle: "", liveSessionId: "target-id", launchSessionHint: null },
+    unverified,
+    2000
+  );
+  assert.equal(prov.filePath, null);
+  assert.equal(prov.sessionCwd, null);
+  assert.equal(prov.resolved, false);
+  const merged = upsertPinnedSession([unverified], prov, { replaceAddress: "t1", replaceKey: unverified.key });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].filePath, null);
+  assert.equal(merged[0].sessionCwd, null);
+  assert.deepEqual(buildResumeArgv(merged[0]), ["omp", "--resume", "target-id"]);
+});
+
+test("filename-only resolved record is not treated as verified when authoritative liveSessionId arrives", async () => {
+  const homeDir = "C:/Users/u";
+  const dir = `${homeDir}/.omp/agent/sessions/--q--repo--`;
+  const fBad = `${dir}/2026-12-31T10-00-00-000Z_target-id.jsonl`;
+  const fakeFs = createFakeFs({
+    [fBad]: JSON.stringify({ type: "title", title: "Filename Only" })
+  });
+  const agent = { address: "t1", pane: "p1", space: "s1", app: "omp", title: "Filename Only" };
+  const infoTitle = inspectLiveAgent(
+    agent,
+    [{ pane: "p1", terminal: "t1", cwd: "Q:/repo" }],
+    [{ address: "t1", agent: "omp" }],
+    [agent],
+    [{ id: "s1", folder: "Q:/repo" }]
+  );
+  const first = await resolvePinnedAgentSession(infoTitle, homeDir, fakeFs, null, 1000);
+  assert.equal(first.resolved, true);
+  assert.equal(first.idVerified, false);
+
+  // Unmatched provisional pass without liveSessionId must NOT promote idVerified to true.
+  const interim = buildProvisionalPinnedRecord(infoTitle, first, 1500);
+  assert.equal(interim.idVerified, false);
+
+  // Now authoritative liveSessionId arrives matching filename, but file has no session record ID.
+  const prov = buildProvisionalPinnedRecord(
+    { ...infoTitle, liveSessionId: "target-id" },
+    interim,
+    2000
+  );
+  assert.equal(prov.filePath, null);
+  assert.equal(prov.idVerified, false);
+  const merged = upsertPinnedSession([interim], prov, { replaceAddress: "t1", replaceKey: interim.key });
+  assert.equal(merged[0].filePath, null);
+  assert.equal(merged[0].idVerified, false);
+  assert.deepEqual(buildResumeArgv(merged[0]), ["omp", "--resume", "target-id"]);
+});
+
+test("incomplete post-exit pass on detachedB preserves sanitized identity instead of reapplying stale launch hint", async () => {
+  const homeDir = "C:/Users/u";
+  const dir = `${homeDir}/.omp/agent/sessions/--q--study-vnote--`;
+  const fA = `${dir}/2026-12-31T10-00-00-000Z_sess-a.jsonl`;
+  const fB = `${dir}/2026-12-30T10-00-00-000Z_sess-b.jsonl`;
+  const fakeFs = createFakeFs({
+    [fA]: [
+      JSON.stringify({ type: "title", title: "Session A", pad: "x".repeat(400) }),
+      JSON.stringify({ type: "session", id: "sess-a", cwd: "Q:/study/vnote" })
+    ].join("\n"),
+    [fB]: [
+      JSON.stringify({ type: "title", title: "Session B" }),
+      JSON.stringify({ type: "session", id: "sess-b", cwd: "Q:/study/vnote" })
+    ].join("\n")
+  });
+  const detachedB = {
+    key: "detached:1000:1",
+    address: null,
+    provider: "omp",
+    sessionId: null,
+    filePath: null,
+    sessionCwd: null,
+    resolved: false,
+    title: "Session B"
+  };
+  const infoBWithStaleLaunchA = {
+    agent: { address: "t10", space_name: "vnote" },
+    provider: "omp",
+    cwd: "Q:/study/vnote",
+    paneTitle: "π > Session B",
+    liveSessionId: null,
+    launchSessionHint: fA
+  };
+  const meta1 = {};
+  const p1 = await resolvePinnedAgentSession(infoBWithStaleLaunchA, homeDir, fakeFs, detachedB, 1000, {
+    postExit: true,
+    maxScanChars: 200,
+    metaOut: meta1
+  });
+  assert.equal(meta1.complete, false);
+  assert.equal(p1.key, "detached:1000:1");
+  assert.equal(p1.sessionId, null);
+  assert.equal(p1.filePath, null);
+
+  const meta2 = {};
+  const p2 = await resolvePinnedAgentSession(infoBWithStaleLaunchA, homeDir, fakeFs, p1, 2000, {
+    postExit: true,
+    maxScanChars: 200,
+    metaOut: meta2
+  });
+  assert.equal(meta2.matched, true);
+  assert.equal(p2.sessionId, "sess-b");
+});
+
+test("contradicted verified pin revokes stale filePath on complete unmatched liveSessionId discovery", async () => {
+  const homeDir = "C:/Users/u";
+  const dir = `${homeDir}/.omp/agent/sessions/--q--repo--`;
+  const f = `${dir}/2026-12-31T10-00-00-000Z_auth-9.jsonl`;
+  let content = [
+    JSON.stringify({ type: "title", title: "Auth Nine" }),
+    JSON.stringify({ type: "session", id: "auth-9", cwd: "Q:/repo" })
+  ].join("\n");
+  const fsAdapter = {
+    async readFile(p) { return p === f ? content : null; },
+    async readdir(p) { return p === dir ? ["2026-12-31T10-00-00-000Z_auth-9.jsonl"] : []; },
+    async readdirWithTypes(p) { return p === `${homeDir}/.omp/agent/sessions` ? [{ name: "--q--repo--", isDirectory: true }] : []; }
+  };
+  const info = {
+    agent: { address: "t1", space_name: "repo" },
+    provider: "omp",
+    cwd: "Q:/repo",
+    paneTitle: "Auth Nine",
+    liveSessionId: "auth-9",
+    launchSessionHint: null
+  };
+  const verified = await resolvePinnedAgentSession(info, homeDir, fsAdapter, null, 1000);
+  assert.equal(verified.resolved, true);
+  assert.equal(verified.idVerified, true);
+  assert.equal(verified.filePath, f);
+
+  // Mixed-case existing verified pin with unreadable file keeps exactly 1 verified pin (no duplicate).
+  const unreadableFs = {
+    async readFile() { return null; },
+    async readdir() { return []; },
+    async readdirWithTypes() { return []; }
+  };
+  const mixedVerified = { ...verified, key: "omp:AUTH-9", sessionId: "AUTH-9" };
+  const kept = await resolvePinnedAgentSession(info, homeDir, unreadableFs, mixedVerified, 1500);
+  const mergedKept = upsertPinnedSession([mixedVerified], kept, { replaceAddress: "t1", replaceKey: mixedVerified.key });
+  assert.equal(mergedKept.length, 1);
+  assert.equal(mergedKept[0].filePath, f);
+  assert.equal(mergedKept[0].resolved, true);
+
+  // Mixed-case existing verified pin: file rewritten without internal session ID revokes cleanly to 1 record.
+  content = JSON.stringify({ type: "title", title: "Auth Nine" });
+  const revoked = await resolvePinnedAgentSession(info, homeDir, fsAdapter, mixedVerified, 2000);
+  const merged = upsertPinnedSession([mixedVerified], revoked, { replaceAddress: "t1", replaceKey: mixedVerified.key });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].filePath, null);
+  assert.equal(merged[0].resolved, false);
+  assert.equal(merged[0].idVerified, false);
+  assert.deepEqual(buildResumeArgv(merged[0]), ["omp", "--resume", "auth-9"]);
+});

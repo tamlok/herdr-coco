@@ -7,6 +7,7 @@ import {
   extractSessionHints,
   isPathWithin,
   normalizePath,
+  normalizeTitleForMatch,
   resolveActiveCwd,
   resolveFocusedPaneTitle,
   resolveFocusedTerminalAddress,
@@ -226,4 +227,85 @@ test("selectActiveSession enforces explicit no-match policy and live title prece
 
 test("summarizeTools aggregates duplicate tool calls", () => {
   assert.deepEqual(summarizeTools(["read", "read", "bash", "read"]), ["read ×3", "bash"]);
+});
+
+test("normalizeTitleForMatch and buildContextKey ignore OMP pi spinner/status prefixes", () => {
+  assert.equal(
+    normalizeTitleForMatch("π > 󰆒 PASTE: Clarify code block paste behavior"),
+    "paste: clarify code block paste behavior"
+  );
+  assert.equal(
+    normalizeTitleForMatch("π ⠋ 󰆒 PASTE: Clarify code block paste behavior"),
+    "paste: clarify code block paste behavior"
+  );
+  assert.equal(normalizeTitleForMatch("π ⣄ 调试"), "调试");
+  assert.equal(normalizeTitleForMatch("π-calculus"), "π-calculus");
+
+  assert.equal(
+    buildContextKey("Q:\\study\\vnote", "t10", "omp", "π ⠋ 󰆒 PASTE: Clarify", null, null),
+    buildContextKey("Q:\\study\\vnote", "t10", "omp", "π ⠙ 󰆒 PASTE: Clarify", null, null)
+  );
+  assert.equal(
+    buildContextKey("Q:\\study\\vnote", "t10", "omp", "π ⠋ 󰆒 PASTE: Clarify", null, null),
+    buildContextKey("Q:\\study\\vnote", "t10", "omp", "π > 󰆒 PASTE: Clarify", null, null)
+  );
+
+  // Short title with OMP spinner prefix still matches exactly
+  const sessions = [
+    { id: "omp-1", provider: "omp", title: "调试", cwdExact: true, inUse: false, updatedAt: "2026-12-31T10:00:00Z" }
+  ];
+  assert.equal(
+    selectActiveSession(sessions, { provider: "omp", paneTitle: "π ⠋ 调试" })?.id,
+    "omp-1"
+  );
+});
+
+test("selectActiveSession suppresses uniqueness-dependent fallbacks when discovery is incomplete", () => {
+  const singleOmp = [
+    { id: "omp-unrelated-001", provider: "omp", title: "Unrelated huge session", cwdExact: true, inUse: false, updatedAt: "2026-12-31T10:00:00Z" }
+  ];
+  // Single-exact-CWD fallback must NOT fire on incomplete discovery
+  assert.equal(
+    selectActiveSession(singleOmp, { provider: "omp", paneTitle: "Other task", complete: false }),
+    null
+  );
+  // Prefix launch hint must NOT fire on incomplete discovery
+  assert.equal(
+    selectActiveSession(singleOmp, { provider: "omp", launchSessionHint: "omp-unrelated", complete: false }),
+    null
+  );
+  // Exact liveSessionId and exact title match still succeed on incomplete discovery
+  assert.equal(
+    selectActiveSession(singleOmp, { provider: "omp", liveSessionId: "omp-unrelated-001", complete: false })?.id,
+    "omp-unrelated-001"
+  );
+  assert.equal(
+    selectActiveSession(singleOmp, { provider: "omp", paneTitle: "π > Unrelated huge session", complete: false })?.id,
+    "omp-unrelated-001"
+  );
+});
+
+test("selectActiveSession defers substring title and stale launch hint when discovery is incomplete", () => {
+  const partial = [
+    { id: "omp-partial", provider: "omp", title: "Implement paste", cwdExact: true, inUse: false, updatedAt: "2026-12-31T10:00:00Z" }
+  ];
+  // Substring match (score === 1) must wait for complete discovery so an older exact title isn't shadowed
+  assert.equal(
+    selectActiveSession(partial, { provider: "omp", paneTitle: "Implement paste behavior", complete: false }),
+    null
+  );
+  assert.equal(
+    selectActiveSession(partial, { provider: "omp", paneTitle: "Implement paste behavior", complete: true })?.id,
+    "omp-partial"
+  );
+  // Stale launch hint must not preempt a live pane title while discovery is incomplete
+  assert.equal(
+    selectActiveSession(partial, {
+      provider: "omp",
+      paneTitle: "Different live title",
+      launchSessionHint: "omp-partial",
+      complete: false
+    }),
+    null
+  );
 });

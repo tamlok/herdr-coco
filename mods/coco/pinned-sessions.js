@@ -7,7 +7,7 @@ import {
   resolveFocusedPaneTitle,
   selectActiveSession
 } from "./sessions.js";
-import { discoverSessionsForCwd } from "./loader.js";
+import { DEFAULT_OMP_SCAN_CHAR_BUDGET, discoverSessionsForCwd } from "./loader.js";
 import { parseOmpHeader } from "./parsers/omp.js";
 
 export const PINNED_SESSIONS_STORAGE_KEY = "coco.pinnedSessions";
@@ -57,6 +57,7 @@ function sanitizeRecord(raw) {
     sessionId,
     filePath,
     resolved: Boolean(raw.resolved),
+    idVerified: Boolean(raw.idVerified),
     sessionCwd: typeof raw.sessionCwd === "string" && raw.sessionCwd.trim() ? raw.sessionCwd.trim() : null,
     displayCwd: typeof raw.displayCwd === "string" && raw.displayCwd.trim() ? raw.displayCwd.trim() : null,
     title: typeof raw.title === "string" ? raw.title.trim() : "",
@@ -161,7 +162,7 @@ export function inspectLiveAgent(agent, paneList = [], terminalList = [], agentL
     agent.address,
     provider,
     normalizePath(cwd),
-    paneTitle,
+    normalizeTitleForMatch(paneTitle),
     liveSessionId || "",
     launchSessionHint || ""
   ].join("::");
@@ -185,16 +186,23 @@ export function buildProvisionalPinnedRecord(info, existing = null, now = Date.n
   let filePath = existing?.filePath || null;
   let sessionCwd = existing?.sessionCwd || null;
   let resolved = Boolean(existing?.resolved);
+  let idVerified = Boolean(existing?.idVerified);
 
   if (liveSessionId) {
-    const sameConfirmedId = Boolean(sessionId && sessionId.toLowerCase() === liveSessionId.toLowerCase());
+    const sameConfirmedId = Boolean(
+      existing?.resolved &&
+        existing?.idVerified &&
+        sessionId &&
+        sessionId.toLowerCase() === liveSessionId.toLowerCase()
+    );
     sessionId = liveSessionId;
     if (!sameConfirmedId) {
-      // Authoritative liveSessionId arrived without a matching prior sessionId:
+      // Authoritative liveSessionId arrived without an independently verified prior sessionId:
       // drop any unverified/stale filePath and sessionCwd.
       filePath = null;
       sessionCwd = null;
       resolved = false;
+      idVerified = false;
     }
   } else if (!sessionId && launchSessionHint) {
     if (provider === "omp" && /\.jsonl$/i.test(launchSessionHint)) {
@@ -204,6 +212,7 @@ export function buildProvisionalPinnedRecord(info, existing = null, now = Date.n
       sessionId = launchSessionHint;
     }
     resolved = false;
+    idVerified = false;
   }
 
   const key = sessionId ? `${provider}:${sessionId}` : `addr:${agent.address}`;
@@ -214,6 +223,7 @@ export function buildProvisionalPinnedRecord(info, existing = null, now = Date.n
     sessionId,
     filePath,
     resolved,
+    idVerified,
     sessionCwd,
     displayCwd: cwd || existing?.displayCwd || null,
     title: existing?.title || paneTitle || agent.tab_name || agent.program?.name || "",
@@ -224,7 +234,7 @@ export function buildProvisionalPinnedRecord(info, existing = null, now = Date.n
   });
 }
 
-function selectPostExitSession(discovered, { provider, liveSessionId, launchSessionHint, paneTitle }) {
+function selectPostExitSession(discovered, { provider, liveSessionId, launchSessionHint, paneTitle, complete = true }) {
   // Post-exit matching: never rely on Copilot's inUse lock (the exited session is unlocked,
   // and another active session in the same workspace might still be locked).
   const candidates = discovered.filter((s) => s.provider === provider && !s.inUse);
@@ -232,7 +242,9 @@ function selectPostExitSession(discovered, { provider, liveSessionId, launchSess
 
   if (liveSessionId) {
     const needle = liveSessionId.toLowerCase();
-    const exact = candidates.filter((s) => String(s.id || "").toLowerCase() === needle);
+    const exact = candidates.filter(
+      (s) => s.idFromHeader !== false && String(s.id || "").toLowerCase() === needle
+    );
     return exact.length === 1 ? exact[0] : null;
   }
 
@@ -244,7 +256,7 @@ function selectPostExitSession(discovered, { provider, liveSessionId, launchSess
     }
   }
 
-  if (launchSessionHint) {
+  if (launchSessionHint && (complete || !paneTitle)) {
     if (provider === "omp" && /\.jsonl$/i.test(launchSessionHint)) {
       const normHint = normalizePath(launchSessionHint);
       const byPath = candidates.filter((s) => s.filePath && normalizePath(s.filePath) === normHint);
@@ -264,9 +276,17 @@ export async function resolvePinnedAgentSession(
   fsAdapter,
   existing = null,
   now = Date.now(),
-  { postExit = false } = {}
+  { postExit = false, isCancelled = null, maxScanChars = DEFAULT_OMP_SCAN_CHAR_BUDGET, revalidateRecent = true, metaOut = null } = {}
 ) {
   if (!info?.agent || !SUPPORTED_PROVIDERS.has(info.provider)) return null;
+  if (isCancelled?.()) {
+    if (metaOut) {
+      metaOut.complete = false;
+      metaOut.cancelled = true;
+      metaOut.matched = false;
+    }
+    return null;
+  }
   const { agent, provider, cwd, paneTitle, liveSessionId, launchSessionHint } = info;
   const searchCwds = [];
   if (cwd) searchCwds.push(cwd);
@@ -275,15 +295,49 @@ export async function resolvePinnedAgentSession(
   }
 
   let matched = null;
+  let discoveryComplete = true;
   if (searchCwds.length > 0 && homeDir && fsAdapter) {
     const allDiscovered = [];
     const seenIds = new Set();
+    const seenIndex = new Map();
     for (const dir of searchCwds) {
-      const found = await discoverSessionsForCwd(dir, homeDir, fsAdapter, provider);
+      if (isCancelled?.()) {
+        if (metaOut) {
+          metaOut.complete = false;
+          metaOut.cancelled = true;
+          metaOut.matched = false;
+        }
+        return null;
+      }
+      const discoveryMeta = { complete: true, cancelled: false };
+      const found = await discoverSessionsForCwd(dir, homeDir, fsAdapter, provider, {
+        isCancelled,
+        liveSessionId,
+        preferredFilePath: existing?.filePath || null,
+        revalidateRecent,
+        maxScanChars,
+        metaOut: discoveryMeta
+      });
+      if (discoveryMeta.cancelled || isCancelled?.()) {
+        if (metaOut) {
+          metaOut.complete = false;
+          metaOut.cancelled = true;
+          metaOut.matched = false;
+        }
+        return null;
+      }
+      if (!discoveryMeta.complete) discoveryComplete = false;
       for (const s of found) {
         const k = `${s.provider}:${s.id}`;
-        if (seenIds.has(k)) continue;
+        if (seenIds.has(k)) {
+          const prevIdx = seenIndex.get(k);
+          if (prevIdx != null && allDiscovered[prevIdx]?.idFromHeader === false && s.idFromHeader !== false) {
+            allDiscovered[prevIdx] = s;
+          }
+          continue;
+        }
         seenIds.add(k);
+        seenIndex.set(k, allDiscovered.length);
         allDiscovered.push(s);
       }
     }
@@ -293,7 +347,8 @@ export async function resolvePinnedAgentSession(
         provider,
         liveSessionId,
         launchSessionHint,
-        paneTitle
+        paneTitle,
+        complete: discoveryComplete
       });
     } else {
       // Honor sessions.js precedence strictly: liveSessionId -> paneTitle -> launchSessionHint.
@@ -305,28 +360,55 @@ export async function resolvePinnedAgentSession(
         provider,
         liveSessionId,
         launchSessionHint: effectiveLaunchHint,
-        paneTitle
+        paneTitle,
+        complete: discoveryComplete
       });
-      // Fall back to exact OMP .jsonl filePath match from discovered candidates when not yet matched.
-      if (!matched && provider === "omp" && launchSessionHint && /\.jsonl$/i.test(launchSessionHint)) {
+      // Fall back to exact OMP .jsonl filePath match from discovered candidates when discovery is complete or no pane title competes.
+      if (!matched && (discoveryComplete || !paneTitle) && provider === "omp" && launchSessionHint && /\.jsonl$/i.test(launchSessionHint)) {
         const normHintPath = normalizePath(launchSessionHint);
         const byPath = allDiscovered.filter((s) => s.filePath && normalizePath(s.filePath) === normHintPath);
-        if (byPath.length === 1 && (!liveSessionId || String(byPath[0].id || "").toLowerCase() === liveSessionId.toLowerCase())) {
+        if (
+          byPath.length === 1 &&
+          (!liveSessionId ||
+            (byPath[0].idFromHeader !== false &&
+              String(byPath[0].id || "").toLowerCase() === liveSessionId.toLowerCase()))
+        ) {
           matched = byPath[0];
         }
       }
     }
   }
-
   // Direct explicit OMP .jsonl fallback works for both live and post-exit discovery,
-  // even when live CWD differs from the session's recorded workspace or is unavailable.
-  if (!matched && provider === "omp" && launchSessionHint && /\.jsonl$/i.test(launchSessionHint) && fsAdapter) {
+  // only when discovery is complete or no competing live pane title is present.
+  if (!matched && (discoveryComplete || !paneTitle) && provider === "omp" && launchSessionHint && /\.jsonl$/i.test(launchSessionHint) && fsAdapter) {
+    if (isCancelled?.()) {
+      if (metaOut) {
+        metaOut.complete = false;
+        metaOut.cancelled = true;
+        metaOut.matched = false;
+      }
+      return null;
+    }
     const rawText = await fsAdapter.readFile(launchSessionHint);
+    if (isCancelled?.()) {
+      if (metaOut) {
+        metaOut.complete = false;
+        metaOut.cancelled = true;
+        metaOut.matched = false;
+      }
+      return null;
+    }
     if (rawText != null) {
-      const header = parseOmpHeader(rawText, parseOmpPathSessionId(launchSessionHint));
-      if (header.id && (!liveSessionId || header.id.toLowerCase() === liveSessionId.toLowerCase())) {
+      const header = parseOmpHeader(rawText, "");
+      const parsedId = String(header.id || "");
+      const resolvedId = parsedId || parseOmpPathSessionId(launchSessionHint);
+      if (
+        resolvedId &&
+        (!liveSessionId || (parsedId && parsedId.toLowerCase() === liveSessionId.toLowerCase()))
+      ) {
         matched = {
-          id: header.id,
+          id: resolvedId,
+          idFromHeader: Boolean(parsedId),
           provider: "omp",
           title: header.title || "",
           cwd: header.cwd || null,
@@ -334,6 +416,11 @@ export async function resolvePinnedAgentSession(
         };
       }
     }
+  }
+  if (metaOut) {
+    metaOut.complete = discoveryComplete;
+    metaOut.cancelled = false;
+    metaOut.matched = Boolean(matched);
   }
 
   if (matched) {
@@ -344,6 +431,7 @@ export async function resolvePinnedAgentSession(
       sessionId: matched.id,
       filePath: matched.filePath || null,
       resolved: true,
+      idVerified: matched.idFromHeader !== false,
       // Strictly preserve the session's own recorded workspace CWD (never substitute live pane CWD).
       sessionCwd: matched.cwd || null,
       displayCwd: cwd || existing?.displayCwd || null,
@@ -355,17 +443,47 @@ export async function resolvePinnedAgentSession(
     });
   }
 
-  const provisional = buildProvisionalPinnedRecord(info, existing, now);
-  if (postExit && provisional) {
-    const preservedKey =
-      !provisional.sessionId && existing?.key?.startsWith("detached:")
-        ? existing.key
-        : provisional.key.startsWith("addr:")
-          ? `detached:${now}:${++detachedKeySeq}`
-          : provisional.key;
-    return { ...provisional, key: preservedKey, address: null };
+  if (postExit && !discoveryComplete && existing) {
+    return sanitizeRecord({
+      ...existing,
+      address: null,
+      updatedAt: now
+    });
   }
-  return provisional;
+  let contradictedLiveId = false;
+  if (
+    discoveryComplete &&
+    liveSessionId &&
+    existing?.sessionId &&
+    existing.sessionId.toLowerCase() === liveSessionId.toLowerCase() &&
+    existing.filePath &&
+    provider === "omp" &&
+    fsAdapter
+  ) {
+    const checkText = await fsAdapter.readFile(existing.filePath);
+    if (checkText != null) {
+      const checkId = String(parseOmpHeader(checkText, "").id || "").toLowerCase();
+      if (checkId !== liveSessionId.toLowerCase()) {
+        contradictedLiveId = true;
+      }
+    }
+  }
+  const effectiveExisting = contradictedLiveId
+    ? { ...existing, filePath: null, sessionCwd: null, resolved: false, idVerified: false }
+    : existing;
+  const provisional = buildProvisionalPinnedRecord(info, effectiveExisting, now);
+  const finalProvisional =
+    contradictedLiveId && provisional ? { ...provisional, revokeVerified: true } : provisional;
+  if (postExit && finalProvisional) {
+    const preservedKey =
+      existing?.key?.startsWith("detached:") && !finalProvisional.sessionId
+        ? existing.key
+        : finalProvisional.key.startsWith("addr:")
+          ? `detached:${now}:${++detachedKeySeq}`
+          : finalProvisional.key;
+    return { ...finalProvisional, key: preservedKey, address: null };
+  }
+  return finalProvisional;
 }
 
 export function upsertPinnedSession(
@@ -377,8 +495,16 @@ export function upsertPinnedSession(
   if (!clean) return Array.isArray(records) ? [...records] : [];
   const list = Array.isArray(records) ? [...records] : [];
 
+  const isSameProviderSession = (item) =>
+    !item.key.startsWith("detached:") &&
+    item.provider === clean.provider &&
+    Boolean(item.sessionId && clean.sessionId) &&
+    item.sessionId.toLowerCase() === clean.sessionId.toLowerCase();
   const targetAddr = clean.address || replaceAddress || null;
-  const prevByKey = list.find((item) => item.key === clean.key) || null;
+  const prevByKey =
+    list.find((item) => item.key === clean.key) ||
+    (!clean.key.startsWith("detached:") ? list.find(isSameProviderSession) : null) ||
+    null;
   const prev =
     prevByKey ||
     (replaceKey ? list.find((item) => item.key === replaceKey) : null) ||
@@ -386,8 +512,9 @@ export function upsertPinnedSession(
     null;
   const nextList = [];
   for (const item of list) {
-    // Replace exact key match.
+    // Replace exact key match, or same-provider case-insensitive sessionId match for non-detached records.
     if (item.key === clean.key) continue;
+    if (!clean.key.startsWith("detached:") && isSameProviderSession(item)) continue;
     // Atomically replace explicit originating provisional/unresolved key (never delete a resolved session).
     if (replaceKey && item.key === replaceKey && !item.resolved) continue;
     if (replaceAddress && item.key === `addr:${replaceAddress}`) continue;
@@ -411,6 +538,13 @@ export function upsertPinnedSession(
     clean.sessionId &&
     prev.sessionId.toLowerCase() === clean.sessionId.toLowerCase();
 
+  const verifiedIdentity = Boolean(
+    !nextRecord?.revokeVerified &&
+      sameIdentity &&
+      prev.resolved &&
+      prev.idVerified &&
+      (!clean.filePath || normalizePath(clean.filePath) === normalizePath(prev.filePath))
+  );
   const merged = prev
     ? sanitizeRecord({
         ...prev,
@@ -418,9 +552,10 @@ export function upsertPinnedSession(
         // Never allow a detached/post-exit record (address: null) to overwrite an active live binding on the same key.
         address: clean.address ?? (prevByKey?.address || null),
         pinnedAt: prev.pinnedAt || clean.pinnedAt,
-        resolved: Boolean(clean.resolved || (sameIdentity && prev.resolved)),
-        sessionCwd: clean.sessionCwd || (sameIdentity ? prev.sessionCwd : null) || null,
-        filePath: clean.filePath || (sameIdentity ? prev.filePath : null) || null,
+        resolved: Boolean(clean.resolved || verifiedIdentity),
+        idVerified: clean.resolved ? Boolean(clean.idVerified) : Boolean(clean.idVerified || verifiedIdentity),
+        sessionCwd: clean.sessionCwd || (verifiedIdentity ? prev.sessionCwd : null) || null,
+        filePath: clean.filePath || (verifiedIdentity ? prev.filePath : null) || null,
         program: clean.program || prev.program || null
       })
     : clean;

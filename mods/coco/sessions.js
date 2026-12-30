@@ -223,6 +223,8 @@ export function extractSessionHints(focusInfo, paneList, terminalList, agentList
 export function normalizeTitleForMatch(text) {
   if (typeof text !== "string") return "";
   return text
+    .trim()
+    .replace(/^π\s+/u, "")
     .replace(/^[^\p{L}\p{N}]+/gu, "")
     .replace(/\s+/g, " ")
     .trim()
@@ -256,7 +258,7 @@ export function buildContextKey(cwd, terminalAddr, activeProvider, paneTitle, li
     normalizePath(cwd),
     terminalAddr || "",
     activeProvider || "",
-    paneTitle || "",
+    normalizeTitleForMatch(paneTitle),
     liveSessionId || "",
     launchSessionHint || ""
   ].join("::");
@@ -275,7 +277,8 @@ export function selectActiveSession(sessions, options = {}) {
     provider = null,
     liveSessionId = null,
     launchSessionHint = null,
-    paneTitle = ""
+    paneTitle = "",
+    complete = true
   } = options;
 
   let candidates = provider ? sessions.filter((s) => s.provider === provider) : sessions;
@@ -285,9 +288,10 @@ export function selectActiveSession(sessions, options = {}) {
   }
   if (candidates.length === 0) return null;
 
-  // 1. Authoritative live session ID must match exactly or return null (never fall back to unrelated history).
+  // 1. Authoritative live session ID must match an independently parsed session ID (never filename fallback).
   if (liveSessionId) {
-    return findSessionById(candidates, liveSessionId, { allowPrefix: false });
+    const authoritative = candidates.filter((s) => s.idFromHeader !== false);
+    return findSessionById(authoritative, liveSessionId, { allowPrefix: false });
   }
 
   // 2. Live pane title match beats stale launch-time --resume arguments.
@@ -297,23 +301,30 @@ export function selectActiveSession(sessions, options = {}) {
       .filter((x) => x.score > 0);
     if (scored.length > 0) {
       const maxScore = Math.max(...scored.map((x) => x.score));
-      const topTier = scored.filter((x) => x.score === maxScore).map((x) => x.session);
-      if (topTier.length === 1) return topTier[0];
-      if (launchSessionHint) {
-        const byHint = findSessionById(topTier, launchSessionHint, { allowPrefix: true });
-        if (byHint) return byHint;
+      // When discovery is incomplete, only accept exact title matches (score === 2) so a newer
+      // partial-title session cannot shadow an older exact-title session.
+      if (complete || maxScore === 2) {
+        const topTier = scored.filter((x) => x.score === maxScore).map((x) => x.session);
+        if (topTier.length === 1) return topTier[0];
+        if (!complete) return null;
+        if (launchSessionHint) {
+          const byHint = findSessionById(topTier, launchSessionHint, { allowPrefix: true });
+          if (byHint) return byHint;
+        }
+        const exactCwd = topTier.filter((s) => s.cwdExact);
+        if (exactCwd.length === 1) return exactCwd[0];
+        return null;
       }
-      const exactCwd = topTier.filter((s) => s.cwdExact);
-      if (exactCwd.length === 1) return exactCwd[0];
-      return null;
     }
   }
 
   // 3. Explicit launch-time session hint must match unambiguously or return null.
-  if (launchSessionHint) {
-    return findSessionById(candidates, launchSessionHint, { allowPrefix: true });
+  // When a live pane title is present and discovery is incomplete, do not let a stale launch
+  // hint preempt a not-yet-scanned live title match.
+  if (launchSessionHint && (complete || !paneTitle)) {
+    return findSessionById(candidates, launchSessionHint, { allowPrefix: complete });
   }
-  // 4. Without ID, title match, or hint, only an unambiguous single active candidate matches.
+  if (!complete) return null;
   if (provider === "copilot") {
     if (candidates.length === 1) return candidates[0];
     const exactCwd = candidates.filter((s) => s.cwdExact);
