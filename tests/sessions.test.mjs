@@ -259,6 +259,22 @@ test("normalizeTitleForMatch and buildContextKey ignore OMP pi spinner/status pr
     selectActiveSession(sessions, { provider: "omp", paneTitle: "π ⠋ 调试" })?.id,
     "omp-1"
   );
+  assert.equal(
+    normalizeTitleForMatch("π π ⟳ DELTA: Make updater script output more detailed"),
+    "delta: make updater script output more detailed"
+  );
+  assert.equal(
+    normalizeTitleForMatch("󰚰 DELTA: Make updater script output more detailed"),
+    "delta: make updater script output more detailed"
+  );
+  assert.equal(
+    normalizeTitleForMatch("π-calculus notes"),
+    "π-calculus notes"
+  );
+  assert.equal(
+    buildContextKey("Q:\\study\\vnote", "t10", "omp", "π π ⟳ DELTA: Make updater script output more detailed", null, null),
+    buildContextKey("Q:\\study\\vnote", "t10", "omp", "π π ⠋ DELTA: Make updater script output more detailed", null, null)
+  );
 });
 
 test("selectActiveSession suppresses uniqueness-dependent fallbacks when discovery is incomplete", () => {

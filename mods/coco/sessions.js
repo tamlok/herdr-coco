@@ -234,8 +234,7 @@ export function normalizeTitleForMatch(text) {
   if (typeof text !== "string") return "";
   return text
     .trim()
-    .replace(/^π\s+/u, "")
-    .replace(/^[^\p{L}\p{N}]+/gu, "")
+    .replace(/^(?:(?:π(?=\s|$)|[^\p{L}\p{N}])+\s*)+/gu, "")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
