@@ -22,6 +22,7 @@ import {
   extractSessionHints,
   formatTime,
   resolveActiveCwd,
+  resolveFocusedAgentStatus,
   resolveFocusedPaneTitle,
   resolveFocusedTerminalAddress,
   summarizeTools
@@ -122,6 +123,7 @@ export default class Coco extends View {
     this.lastReconcileAt = 0;
     this.lastContextKey = null;
     this.lastThreadId = null;
+    this.lastAgentStatus = null;
 
     if (checking()) return;
 
@@ -208,15 +210,17 @@ export default class Coco extends View {
     const cwd = resolveActiveCwd(f, p, s);
     const activeProvider = detectActiveProvider(f, p, t, a);
     const paneTitle = resolveFocusedPaneTitle(f, p, a, t);
+    const agentStatus = resolveFocusedAgentStatus(f, p, a, t);
     const { liveSessionId, launchSessionHint } = extractSessionHints(f, p, t, a);
     const terminalAddr = resolveFocusedTerminalAddress(f, p);
     const key = buildContextKey(cwd, terminalAddr, activeProvider, paneTitle, liveSessionId, launchSessionHint);
-    return { cwd, activeProvider, paneTitle, liveSessionId, launchSessionHint, terminalAddr, key };
+    return { cwd, activeProvider, paneTitle, agentStatus, liveSessionId, launchSessionHint, terminalAddr, key };
   }
 
   syncContext(ctx) {
     const changed = this.lastContextKey !== null && this.lastContextKey !== ctx.key;
     this.lastContextKey = ctx.key;
+    this.lastAgentStatus = ctx.agentStatus;
     if (changed) {
       const prevActiveFile = this.activeSession?.filePath || null;
       this.activeSession = null;
@@ -273,7 +277,14 @@ export default class Coco extends View {
     this.refreshInFlight = true;
 
     const ctx = this.readLiveContext();
+    const statusChanged =
+      this.lastContextKey !== null &&
+      this.lastContextKey === ctx.key &&
+      this.lastAgentStatus !== null &&
+      ctx.agentStatus !== this.lastAgentStatus;
     const contextChanged = this.syncContext(ctx);
+    const effectiveSource =
+      statusChanged && source === "timer" && this.activeSession?.filePath ? "watch-active" : source;
 
     if (!ctx.cwd || !ctx.activeProvider) {
       if (gen !== this.loadGen) return;
@@ -310,7 +321,7 @@ export default class Coco extends View {
         herdrFsAdapter,
         {
           forceRediscover: forceRediscover || contextChanged,
-          source,
+          source: effectiveSource,
           watchActive: this.watchActive,
           now,
           lastReconcileAt: this.lastReconcileAt,
@@ -384,8 +395,28 @@ export default class Coco extends View {
     if (!checking() && this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
       this.syncContext(ctx);
       this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true, forceRediscover: true, source: "manual" });
+    } else if (!checking() && this.lastAgentStatus !== null && ctx.agentStatus !== this.lastAgentStatus) {
+      this.lastAgentStatus = ctx.agentStatus;
+      if (this.activeSession?.filePath) {
+        this.scheduleRefresh(cx, {
+          forceScroll: false,
+          urgent: false,
+          showLoading: false,
+          forceRediscover: false,
+          source: "watch-active",
+          activeFilePath: this.activeSession.filePath
+        });
+      } else if (this.refreshInFlight && ctx.cwd && ctx.activeProvider) {
+        this.scheduleRefresh(cx, {
+          forceScroll: false,
+          urgent: false,
+          showLoading: false,
+          forceRediscover: false,
+          source: "watch-active",
+          activeFilePath: null
+        });
+      }
     }
-
     return v_flex()
       .id("coco-root")
       .size_full()

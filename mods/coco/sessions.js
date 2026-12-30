@@ -183,6 +183,16 @@ export function resolveFocusedPaneTitle(focusInfo, paneList, agentList = [], ter
   return "";
 }
 
+export function resolveFocusedAgentStatus(focusInfo, paneList, agentList = [], terminalList = []) {
+  const { pane, terminal, agent } = getFocusedEntities(focusInfo, paneList, terminalList, agentList);
+  for (const candidate of [agent?.status, pane?.status, terminal?.status]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim().toLowerCase();
+    }
+  }
+  return "";
+}
+
 export function extractSessionHints(focusInfo, paneList, terminalList, agentList = []) {
   const { pane, terminal, agent } = getFocusedEntities(focusInfo, paneList, terminalList, agentList);
   const uuidRegex = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;

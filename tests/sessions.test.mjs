@@ -9,6 +9,7 @@ import {
   normalizePath,
   normalizeTitleForMatch,
   resolveActiveCwd,
+  resolveFocusedAgentStatus,
   resolveFocusedPaneTitle,
   resolveFocusedTerminalAddress,
   selectActiveSession,
@@ -308,4 +309,35 @@ test("selectActiveSession defers substring title and stale launch hint when disc
     }),
     null
   );
+});
+
+test("resolveFocusedAgentStatus reads focused agent/pane/terminal status", () => {
+  assert.equal(
+    resolveFocusedAgentStatus(
+      { pane: "p1", terminal: "t10" },
+      [{ pane: "p1", terminal: "t10", status: "idle" }],
+      [{ address: "t10", status: "done" }],
+      [{ address: "t10", status: "working" }]
+    ),
+    "done"
+  );
+  assert.equal(
+    resolveFocusedAgentStatus(
+      { pane: "p1", terminal: "t10" },
+      [{ pane: "p1", terminal: "t10", status: "Working" }],
+      [],
+      []
+    ),
+    "working"
+  );
+  assert.equal(
+    resolveFocusedAgentStatus(
+      { pane: "p1", terminal: "t10" },
+      [{ pane: "p1", terminal: "t10" }],
+      [],
+      [{ address: "t10", status: "  Done  " }]
+    ),
+    "done"
+  );
+  assert.equal(resolveFocusedAgentStatus({ pane: "p1" }, [], [], []), "");
 });
