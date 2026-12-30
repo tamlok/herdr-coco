@@ -134,6 +134,10 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
     if (metaOut) {
       metaOut.complete = true;
       metaOut.cancelled = false;
+      metaOut.filesRead = 0;
+      metaOut.charsRead = 0;
+      metaOut.cacheHits = 0;
+      metaOut.fastPathHit = false;
     }
     return [];
   }
@@ -156,7 +160,10 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
   const sessions = [];
   let allComplete = true;
   let charsRead = 0;
-
+  let totalFilesRead = 0;
+  let totalCharsRead = 0;
+  let cacheHits = 0;
+  let fastPathHit = false;
   for (const dir of matchingDirs) {
     if (isCancelled?.()) {
       if (metaOut) {
@@ -207,6 +214,8 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
         }
         return { cancelled: false, entry: null };
       }
+      totalFilesRead += 1;
+      totalCharsRead += text.length;
       if (countBudget) {
         charsRead += text.length;
       }
@@ -244,9 +253,14 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
         const candidate = buildOmpSession(entry, normCwd);
         const parsedId = String(entry?.header?.id || "").toLowerCase();
         if (candidate && parsedId === needle) {
+          fastPathHit = true;
           if (metaOut) {
             metaOut.complete = true;
             metaOut.cancelled = false;
+            metaOut.filesRead = totalFilesRead;
+            metaOut.charsRead = totalCharsRead;
+            metaOut.cacheHits = cacheHits;
+            metaOut.fastPathHit = true;
           }
           return [candidate];
         }
@@ -276,6 +290,7 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
         }
         return [];
       }
+      if (res.entry) refreshedThisPass.add(file);
     }
     // Progressive newest-first scan for uncached files.
     let seenCached = false;
@@ -300,11 +315,15 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
         }
         return [];
       }
+      if (res.entry) refreshedThisPass.add(file);
     }
 
     for (const file of jsonlFiles) {
       const entry = dirCache?.get(file);
       if (!entry) continue;
+      if (!refreshedThisPass.has(file)) {
+        cacheHits += 1;
+      }
       const session = buildOmpSession(entry, normCwd);
       if (session) sessions.push(session);
     }
@@ -313,6 +332,10 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
   if (metaOut) {
     metaOut.complete = allComplete;
     metaOut.cancelled = false;
+    metaOut.filesRead = totalFilesRead;
+    metaOut.charsRead = totalCharsRead;
+    metaOut.cacheHits = cacheHits;
+    metaOut.fastPathHit = fastPathHit;
   }
   return sessions;
 }
@@ -346,9 +369,16 @@ async function discoverCopilotSessions(normCwd, homeDir, fsAdapter, { inUseOnly 
     if (metaOut) {
       metaOut.complete = true;
       metaOut.cancelled = false;
+      metaOut.filesRead = 0;
+      metaOut.charsRead = 0;
+      metaOut.cacheHits = 0;
+      metaOut.fastPathHit = false;
     }
     return [];
   }
+
+  let totalFilesRead = 0;
+  let totalCharsRead = 0;
 
   const sessions = [];
   for (const entry of dirEntries) {
@@ -387,7 +417,8 @@ async function discoverCopilotSessions(normCwd, homeDir, fsAdapter, { inUseOnly 
       return [];
     }
     if (yamlText == null) continue;
-
+    totalFilesRead += 1;
+    totalCharsRead += yamlText.length;
     const meta = parseWorkspaceYaml(yamlText);
     const normSessionCwd = normalizePath(meta.cwd);
     const normGitRoot = normalizePath(meta.gitRoot);
@@ -425,6 +456,10 @@ async function discoverCopilotSessions(normCwd, homeDir, fsAdapter, { inUseOnly 
   if (metaOut) {
     metaOut.complete = true;
     metaOut.cancelled = false;
+    metaOut.filesRead = totalFilesRead;
+    metaOut.charsRead = totalCharsRead;
+    metaOut.cacheHits = 0;
+    metaOut.fastPathHit = false;
   }
   return sessions;
 }
@@ -554,7 +589,14 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
   const activeSession = current?.activeSession || null;
   const currentThread = current?.thread || null;
   if (isCancelled?.()) {
-    return { skipped: true, reconciled: false, complete: false, activeSession, thread: currentThread };
+    return {
+      skipped: true,
+      reconciled: false,
+      complete: false,
+      activeSession,
+      thread: currentThread,
+      debug: { path: "cancelled", reconcileDue: false }
+    };
   }
   const hasError = Boolean(current?.hasError);
   const reconcileDue =
@@ -573,13 +615,34 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     if (activeSession.provider === "copilot") {
       const stillLocked = await hasCopilotLock(activeSession.watchDir, fsAdapter);
       if (isCancelled?.()) {
-        return { skipped: true, reconciled: false, complete: false, activeSession, thread: currentThread };
+        return {
+          skipped: true,
+          reconciled: false,
+          complete: false,
+          activeSession,
+          thread: currentThread,
+          debug: { path: "cancelled", reconcileDue }
+        };
       }
       if (stillLocked) {
-        return { skipped: true, reconciled: false, complete: true, activeSession, thread: currentThread };
+        return {
+          skipped: true,
+          reconciled: false,
+          complete: true,
+          activeSession,
+          thread: currentThread,
+          debug: { path: "timer-fast-skip", reconcileDue }
+        };
       }
     } else {
-      return { skipped: true, reconciled: false, complete: true, activeSession, thread: currentThread };
+      return {
+        skipped: true,
+        reconciled: false,
+        complete: true,
+        activeSession,
+        thread: currentThread,
+        debug: { path: "timer-fast-skip", reconcileDue }
+      };
     }
   }
 
@@ -594,13 +657,27 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
       activeSession.provider !== "copilot" ||
       (await hasCopilotLock(activeSession.watchDir, fsAdapter));
     if (isCancelled?.()) {
-      return { skipped: true, reconciled: false, complete: false, activeSession, thread: currentThread };
+      return {
+        skipped: true,
+        reconciled: false,
+        complete: false,
+        activeSession,
+        thread: currentThread,
+        debug: { path: "cancelled", reconcileDue }
+      };
     }
     if (lockOk) {
       if (activeSession.provider === "omp") {
         const rawText = await fsAdapter.readFile(activeSession.filePath);
         if (isCancelled?.()) {
-          return { skipped: true, reconciled: false, activeSession, thread: currentThread };
+          return {
+            skipped: true,
+            reconciled: false,
+            complete: false,
+            activeSession,
+            thread: currentThread,
+            debug: { path: "cancelled", reconcileDue }
+          };
         }
         if (rawText != null) {
           const entries = parseJsonlLines(rawText);
@@ -628,25 +705,44 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
                 title: freshTitle,
                 updatedAt: freshHeader.updatedAt || activeSession.updatedAt
               },
-              thread
+              thread,
+              debug: {
+                path: "watch-active-omp",
+                reconcileDue,
+                filesRead: 1,
+                charsRead: rawText.length
+              }
             };
           }
         }
       } else {
         const thread = await loadSessionThread(activeSession, fsAdapter, { isCancelled });
         if (isCancelled?.()) {
-          return { skipped: true, reconciled: false, activeSession, thread: currentThread };
+          return {
+            skipped: true,
+            reconciled: false,
+            complete: false,
+            activeSession,
+            thread: currentThread,
+            debug: { path: "cancelled", reconcileDue }
+          };
         }
         if (thread != null) {
           return {
             skipped: false,
             reconciled: false,
+            complete: true,
             activeSession: {
               ...activeSession,
               title: thread.title || activeSession.title,
               updatedAt: thread.updatedAt || activeSession.updatedAt
             },
-            thread
+            thread,
+            debug: {
+              path: "watch-active-copilot",
+              reconcileDue,
+              filesRead: 1
+            }
           };
         }
       }
@@ -655,9 +751,23 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
 
   // 3. Full/progressive discovery + selection + thread load.
   if (isCancelled?.()) {
-    return { skipped: true, reconciled: false, activeSession, thread: currentThread };
+    return {
+      skipped: true,
+      reconciled: false,
+      complete: false,
+      activeSession,
+      thread: currentThread,
+      debug: { path: "cancelled", reconcileDue }
+    };
   }
-  const discoveryMeta = { complete: true, cancelled: false };
+  const discoveryMeta = {
+    complete: true,
+    cancelled: false,
+    filesRead: 0,
+    charsRead: 0,
+    cacheHits: 0,
+    fastPathHit: false
+  };
   const discovered = await discoverSessionsForCwd(
     ctx.cwd,
     homeDir,
@@ -679,7 +789,14 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     }
   );
   if (discoveryMeta.cancelled || isCancelled?.()) {
-    return { skipped: true, reconciled: false, complete: false, activeSession, thread: currentThread };
+    return {
+      skipped: true,
+      reconciled: false,
+      complete: false,
+      activeSession,
+      thread: currentThread,
+      debug: { path: "cancelled", reconcileDue }
+    };
   }
   const chosen = selectActiveSession(discovered, {
     provider: ctx.activeProvider,
@@ -690,13 +807,29 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
   });
   const thread = chosen ? await loadSessionThread(chosen, fsAdapter, { isCancelled }) : null;
   if (isCancelled?.()) {
-    return { skipped: true, reconciled: false, complete: false, activeSession, thread: currentThread };
+    return {
+      skipped: true,
+      reconciled: false,
+      complete: false,
+      activeSession,
+      thread: currentThread,
+      debug: { path: "cancelled", reconcileDue }
+    };
   }
   return {
     skipped: false,
     reconciled: Boolean(chosen || discoveryMeta.complete),
     complete: discoveryMeta.complete,
     activeSession: chosen,
-    thread
+    thread,
+    debug: {
+      path: "discovery",
+      reconcileDue,
+      discoveredCount: discovered.length,
+      filesRead: discoveryMeta.filesRead || 0,
+      charsRead: discoveryMeta.charsRead || 0,
+      cacheHits: discoveryMeta.cacheHits || 0,
+      fastPathHit: Boolean(discoveryMeta.fastPathHit)
+    }
   };
 }

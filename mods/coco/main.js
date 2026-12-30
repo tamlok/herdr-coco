@@ -3,6 +3,7 @@ import { ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 import {
   agents,
+  appHome,
   checking,
   closeOverlay,
   focused,
@@ -34,6 +35,7 @@ import {
   refreshActiveSession,
   resolveQueuedRefresh
 } from "./loader.js";
+import { classifyLogError, createCocoLogger } from "./logger.js";
 
 function isNotFoundError(err) {
   const code = err?.code;
@@ -67,8 +69,26 @@ const herdrFsAdapter = {
       if (isNotFoundError(err)) return [];
       throw err;
     }
+  },
+  async writeFile(filePath, content) {
+    await fs.writeFile(filePath, content);
+  },
+  async mkdir(dirPath, options) {
+    await fs.mkdir(dirPath, options);
   }
 };
+
+function contextLogFields(ctx) {
+  return {
+    cwd: ctx?.cwd ? baseName(ctx.cwd) : null,
+    provider: ctx?.activeProvider || null,
+    terminalAddr: ctx?.terminalAddr || null,
+    liveSessionId: ctx?.liveSessionId || null,
+    hasLaunchHint: Boolean(ctx?.launchSessionHint),
+    hasPaneTitle: Boolean(ctx?.paneTitle),
+    agentStatus: ctx?.agentStatus || null
+  };
+}
 
 function providerLabel(provider) {
   if (provider === "omp") return "OMP";
@@ -124,21 +144,47 @@ export default class Coco extends View {
     this.lastContextKey = null;
     this.lastThreadId = null;
     this.lastAgentStatus = null;
+    this.logger = createCocoLogger({
+      appHomeDir: appHome(),
+      fsAdapter: herdrFsAdapter,
+      enabled: !checking()
+    });
 
     if (checking()) return;
 
+    this.logger.log("init", {
+      visible: window()?.visible !== false
+    });
+
     cx.timer.every(3000, (cx) => {
       if (window()?.visible === false) return;
-      this.scheduleRefresh(cx, { forceScroll: false, urgent: false, showLoading: false, source: "timer" });
+      this.scheduleRefresh(cx, {
+        forceScroll: false,
+        urgent: false,
+        showLoading: false,
+        source: "timer",
+        trigger: "timer"
+      });
     });
-    this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true, forceRediscover: true, source: "manual" });
+    this.scheduleRefresh(cx, {
+      forceScroll: true,
+      urgent: true,
+      showLoading: true,
+      forceRediscover: true,
+      source: "manual",
+      trigger: "init"
+    });
   }
 
   async close() {
     this.stopWatch();
+    this.logger?.log("close");
+    await this.logger?.flush();
   }
 
   stopWatch() {
+    const prevDir = this.watchedDir;
+    const wasActive = this.watchActive;
     this.watchGen += 1;
     if (this.watchHandle) {
       this.watchHandle.cancel();
@@ -146,6 +192,9 @@ export default class Coco extends View {
     }
     this.watchedDir = null;
     this.watchActive = false;
+    if (prevDir || wasActive) {
+      this.logger?.log("watch.stop", { provider: this.activeSession?.provider || null });
+    }
   }
 
   startWatch(dir, cx) {
@@ -158,6 +207,7 @@ export default class Coco extends View {
     this.watchedDir = dir;
     this.watchActive = true;
     const token = this.watchGen;
+    this.logger?.log("watch.start", { provider: this.activeSession?.provider || null });
 
     cx.spawn(async (cx) => {
       try {
@@ -167,18 +217,33 @@ export default class Coco extends View {
           let changed;
           try {
             changed = await handle;
-          } catch {
+          } catch (err) {
+            if (token === this.watchGen) {
+              this.logger?.log("watch.error", {
+                provider: this.activeSession?.provider || null,
+                errorCode: classifyLogError(err)
+              });
+            }
             break;
           }
           if (token !== this.watchGen) break;
           const activeFilePath = this.activeSession?.filePath || null;
           const kind = classifyWatchBatch(changed, activeFilePath);
+          if (kind !== "none") {
+            this.logger?.log("watch.event", {
+              provider: this.activeSession?.provider || null,
+              kind,
+              changedCount: Array.isArray(changed) ? changed.length : 0,
+              activeFile: activeFilePath ? baseName(activeFilePath) : null
+            });
+          }
           if (kind === "active-only") {
             this.scheduleRefresh(cx, {
               forceScroll: false,
               urgent: false,
               forceRediscover: false,
               source: "watch-active",
+              trigger: "watch-active",
               activeFilePath
             });
           } else if (kind === "rediscover") {
@@ -187,7 +252,8 @@ export default class Coco extends View {
               forceScroll: false,
               urgent: false,
               forceRediscover: true,
-              source: "watch"
+              source: "watch",
+              trigger: "watch"
             });
           }
         }
@@ -223,6 +289,11 @@ export default class Coco extends View {
     this.lastAgentStatus = ctx.agentStatus;
     if (changed) {
       const prevActiveFile = this.activeSession?.filePath || null;
+      const prevSessionId = this.activeSession?.id || null;
+      this.logger?.log("context.change", {
+        ...contextLogFields(ctx),
+        prevSessionId
+      });
       this.activeSession = null;
       this.thread = null;
       this.error = null;
@@ -251,6 +322,7 @@ export default class Coco extends View {
       showLoading = false,
       forceRediscover = false,
       source = "manual",
+      trigger = source,
       activeFilePath = null,
       isContinuation = false
     } = options;
@@ -262,18 +334,25 @@ export default class Coco extends View {
         source,
         activeFilePath
       });
+      this.logger?.log("refresh.queued", {
+        trigger,
+        source,
+        mergedSource: this.pendingRefresh.source,
+        forceRediscover: this.pendingRefresh.forceRediscover
+      });
       return;
     }
     if (urgent) {
       this.pendingRefresh = null;
     }
     cx.spawn(async (cx) => {
-      await this.refreshNow(cx, { forceScroll, showLoading, forceRediscover, source, isContinuation });
+      await this.refreshNow(cx, { forceScroll, showLoading, forceRediscover, source, trigger, isContinuation });
     });
   }
 
-  async refreshNow(cx, { forceScroll = false, showLoading = false, forceRediscover = false, source = "manual", isContinuation = false } = {}) {
+  async refreshNow(cx, { forceScroll = false, showLoading = false, forceRediscover = false, source = "manual", trigger = source, isContinuation = false } = {}) {
     const gen = ++this.loadGen;
+    const startedAt = Date.now();
     this.refreshInFlight = true;
 
     const ctx = this.readLiveContext();
@@ -287,7 +366,17 @@ export default class Coco extends View {
       statusChanged && source === "timer" && this.activeSession?.filePath ? "watch-active" : source;
 
     if (!ctx.cwd || !ctx.activeProvider) {
-      if (gen !== this.loadGen) return;
+      if (gen !== this.loadGen) {
+        this.logger?.log("refresh.cancelled", {
+          gen,
+          loadGen: this.loadGen,
+          source,
+          trigger,
+          durationMs: Date.now() - startedAt,
+          stage: "empty-context"
+        });
+        return;
+      }
       const hadState = Boolean(this.activeSession || this.thread || this.error || this.loading || this.watchedDir);
       this.activeSession = null;
       this.thread = null;
@@ -298,6 +387,16 @@ export default class Coco extends View {
       this.refreshInFlight = false;
       this.pendingRefresh = null;
       this.stopWatch();
+      if (hadState || contextChanged || trigger === "button" || trigger === "init") {
+        this.logger?.log("refresh.empty_context", {
+          gen,
+          source,
+          trigger,
+          ...contextLogFields(ctx),
+          hadState,
+          contextChanged
+        });
+      }
       if (hadState || contextChanged) cx.notify();
       return;
     }
@@ -329,9 +428,33 @@ export default class Coco extends View {
           isCancelled: () => gen !== this.loadGen
         }
       );
-      if (gen !== this.loadGen) return;
-      if (result.skipped) return;
-
+      if (gen !== this.loadGen) {
+        this.logger?.log("refresh.cancelled", {
+          gen,
+          loadGen: this.loadGen,
+          source,
+          effectiveSource,
+          trigger,
+          isContinuation,
+          durationMs: Date.now() - startedAt,
+          stage: "superseded"
+        });
+        return;
+      }
+      if (result.skipped) {
+        if (result.debug?.path === "cancelled") {
+          this.logger?.log("refresh.cancelled", {
+            gen,
+            source,
+            effectiveSource,
+            trigger,
+            isContinuation,
+            durationMs: Date.now() - startedAt,
+            stage: "loader-cancelled"
+          });
+        }
+        return;
+      }
       const { activeSession: chosen, thread, reconciled, complete = true } = result;
       if (reconciled) {
         this.lastReconcileAt = now;
@@ -353,6 +476,34 @@ export default class Coco extends View {
 
       this.startWatch(chosen?.watchDir || null, cx);
 
+      this.logger?.log("refresh.done", {
+        gen,
+        source,
+        effectiveSource,
+        trigger,
+        isContinuation,
+        forceRediscover: forceRediscover || contextChanged,
+        contextChanged,
+        statusChanged,
+        watchActive: this.watchActive,
+        durationMs: Date.now() - startedAt,
+        ...contextLogFields(ctx),
+        path: result.debug?.path || null,
+        reconcileDue: result.debug?.reconcileDue,
+        reconciled,
+        complete,
+        continueScanning,
+        changed,
+        discoveredCount: result.debug?.discoveredCount,
+        filesRead: result.debug?.filesRead,
+        charsRead: result.debug?.charsRead,
+        cacheHits: result.debug?.cacheHits,
+        fastPathHit: result.debug?.fastPathHit,
+        chosenId: chosen?.id || null,
+        chosenFile: chosen?.filePath ? baseName(chosen.filePath) : null,
+        msgCount: thread?.messages?.length || 0
+      });
+
       if (changed) {
         const msgCount = thread?.messages?.length || 0;
         const switchedThread = thread?.id !== this.lastThreadId;
@@ -365,12 +516,30 @@ export default class Coco extends View {
       if (continueScanning) {
         cx.timer.after(150, (innerCx) => {
           if (gen !== this.loadGen) return;
-          this.scheduleRefresh(innerCx, { forceScroll: false, urgent: false, showLoading: true, forceRediscover: false, source: "timer", isContinuation: true });
+          this.scheduleRefresh(innerCx, {
+            forceScroll: false,
+            urgent: false,
+            showLoading: true,
+            forceRediscover: false,
+            source: "timer",
+            trigger: "continuation",
+            isContinuation: true
+          });
         });
       }
     } catch (err) {
       if (gen !== this.loadGen) return;
-      this.error = String(err?.message || err || "Failed to read session files.");
+      const errMsg = String(err?.message || err || "Failed to read session files.");
+      this.logger?.log("refresh.error", {
+        gen,
+        source,
+        trigger,
+        isContinuation,
+        durationMs: Date.now() - startedAt,
+        ...contextLogFields(ctx),
+        errorCode: classifyLogError(err)
+      });
+      this.error = errMsg;
       this.loading = false;
       cx.notify();
     } finally {
@@ -379,7 +548,7 @@ export default class Coco extends View {
         const queued = resolveQueuedRefresh(this.pendingRefresh, this.activeSession?.filePath);
         this.pendingRefresh = null;
         if (queued) {
-          this.scheduleRefresh(cx, { ...queued, urgent: false });
+          this.scheduleRefresh(cx, { ...queued, urgent: false, trigger: `queued-${queued.source}` });
         }
       }
     }
@@ -394,9 +563,23 @@ export default class Coco extends View {
 
     if (!checking() && this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
       this.syncContext(ctx);
-      this.scheduleRefresh(cx, { forceScroll: true, urgent: true, showLoading: true, forceRediscover: true, source: "manual" });
+      this.scheduleRefresh(cx, {
+        forceScroll: true,
+        urgent: true,
+        showLoading: true,
+        forceRediscover: true,
+        source: "manual",
+        trigger: "context-change"
+      });
     } else if (!checking() && this.lastAgentStatus !== null && ctx.agentStatus !== this.lastAgentStatus) {
+      const prevStatus = this.lastAgentStatus;
       this.lastAgentStatus = ctx.agentStatus;
+      this.logger?.log("status.change", {
+        from: prevStatus,
+        to: ctx.agentStatus,
+        hasActiveSession: Boolean(this.activeSession?.filePath),
+        refreshInFlight: this.refreshInFlight
+      });
       if (this.activeSession?.filePath) {
         this.scheduleRefresh(cx, {
           forceScroll: false,
@@ -404,6 +587,7 @@ export default class Coco extends View {
           showLoading: false,
           forceRediscover: false,
           source: "watch-active",
+          trigger: "status-change",
           activeFilePath: this.activeSession.filePath
         });
       } else if (this.refreshInFlight && ctx.cwd && ctx.activeProvider) {
@@ -413,6 +597,7 @@ export default class Coco extends View {
           showLoading: false,
           forceRediscover: false,
           source: "watch-active",
+          trigger: "status-change",
           activeFilePath: null
         });
       }
@@ -476,7 +661,7 @@ export default class Coco extends View {
                   .text_size(11)
                   .text_color(t.muted)
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.scheduleRefresh(cx, { forceScroll: false, urgent: true, showLoading: true, forceRediscover: true, source: "manual" }))
+                  .on_click((_e, cx) => this.scheduleRefresh(cx, { forceScroll: false, urgent: true, showLoading: true, forceRediscover: true, source: "manual", trigger: "button" }))
                   .child(this.loading ? "…" : "Refresh")
               )
               .when(Boolean(overlayId), (el) =>
