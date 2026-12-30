@@ -8,6 +8,7 @@ import {
   closeOverlay,
   focused,
   home,
+  openOverlay,
   panes,
   props,
   spaces,
@@ -36,6 +37,14 @@ import {
   resolveQueuedRefresh
 } from "./loader.js";
 import { classifyLogError, createCocoLogger } from "./logger.js";
+import {
+  buildMessageViewId,
+  buildThreadContextMenuItems,
+  formatPlainTextHtml,
+  getContextMenuDimensions,
+  reconcileSelectionWithThread,
+  updateSelectionState
+} from "./selection.js";
 
 function isNotFoundError(err) {
   const code = err?.code;
@@ -127,7 +136,11 @@ function threadsEqual(a, b) {
 }
 
 export default class Coco extends View {
-  init(_props, cx) {
+  init(initProps, cx) {
+    const viewProps = initProps ?? props() ?? {};
+    this.isContextMenu = viewProps.view === "context-menu";
+    if (this.isContextMenu) return;
+
     this.scroll = ScrollHandle.new();
     this.activeSession = null;
     this.thread = null;
@@ -144,6 +157,7 @@ export default class Coco extends View {
     this.lastContextKey = null;
     this.lastThreadId = null;
     this.lastAgentStatus = null;
+    this.activeSelection = null;
     this.logger = createCocoLogger({
       appHomeDir: appHome(),
       fsAdapter: herdrFsAdapter,
@@ -177,6 +191,7 @@ export default class Coco extends View {
   }
 
   async close() {
+    if (this.isContextMenu) return;
     this.stopWatch();
     this.logger?.log("close");
     await this.logger?.flush();
@@ -300,6 +315,7 @@ export default class Coco extends View {
       this.lastThreadId = null;
       this.lastReconcileAt = 0;
       this.pendingRefresh = null;
+      this.activeSelection = null;
       if (prevActiveFile) {
         invalidateOmpCachePaths(herdrFsAdapter, [prevActiveFile]);
       }
@@ -386,6 +402,7 @@ export default class Coco extends View {
       this.lastReconcileAt = 0;
       this.refreshInFlight = false;
       this.pendingRefresh = null;
+      this.activeSelection = null;
       this.stopWatch();
       if (hadState || contextChanged || trigger === "button" || trigger === "init") {
         this.logger?.log("refresh.empty_context", {
@@ -469,10 +486,12 @@ export default class Coco extends View {
         Boolean(this.error) ||
         this.loading !== nextLoading;
 
+      const switchedThread = thread?.id !== this.lastThreadId;
       this.activeSession = chosen;
       this.thread = thread;
       this.error = null;
       this.loading = nextLoading;
+      this.activeSelection = switchedThread ? null : reconcileSelectionWithThread(this.activeSelection, thread);
 
       this.startWatch(chosen?.watchDir || null, cx);
 
@@ -554,9 +573,63 @@ export default class Coco extends View {
     }
   }
 
+  openThreadContextMenu(e, cx) {
+    const items = buildThreadContextMenuItems(this.activeSelection);
+    if (items.length === 0) return;
+    cx?.stop_propagation?.();
+    const viewProps = props() ?? {};
+    const at = viewProps.overlay && e?.position ? e.position : "pointer";
+    const { width, height } = getContextMenuDimensions(items.length);
+    openOverlay({
+      mod: "coco",
+      kind: "popup",
+      at,
+      width,
+      height,
+      props: { view: "context-menu", items }
+    });
+  }
+
+  renderContextMenu(t, viewProps) {
+    const items = Array.isArray(viewProps.items) ? viewProps.items : [];
+    const overlayId = typeof viewProps.overlay === "string" ? viewProps.overlay : null;
+    return v_flex()
+      .id("coco-context-menu")
+      .size_full()
+      .p(6)
+      .gap(0)
+      .bg(t.surface)
+      .border(1)
+      .border_color(t.border)
+      .rounded(8)
+      .children(
+        items.map((item, idx) =>
+          h_flex()
+            .id(`coco-menu-item-${idx}-${item.id || idx}`)
+            .h(28)
+            .px(10)
+            .items_center()
+            .rounded(6)
+            .text_size(13)
+            .text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => {
+              if (typeof item.text === "string") {
+                cx?.write_to_clipboard?.(item.text);
+              }
+              if (overlayId) closeOverlay(overlayId);
+            })
+            .child(div().truncate().child(item.label || ""))
+        )
+      );
+  }
+
   render(cx) {
     const t = theme();
     const viewProps = props() ?? {};
+    if (this.isContextMenu || viewProps.view === "context-menu") {
+      return this.renderContextMenu(t, viewProps);
+    }
     const bare = Boolean(viewProps.bare);
     const overlayId = typeof viewProps.overlay === "string" ? viewProps.overlay : null;
     const ctx = this.readLiveContext();
@@ -747,6 +820,7 @@ export default class Coco extends View {
       .overflow_y_scrollbar()
       .overflow_x_hidden()
       .track_scroll(this.scroll)
+      .on_mouse_down("right", (e, cx) => this.openThreadContextMenu(e, cx))
       .p(12)
       .gap(10)
       .children(messages.map((msg, idx) => this.renderMessage(t, msg, idx)));
@@ -803,21 +877,47 @@ export default class Coco extends View {
             el.child(div().text_size(10).text_color(t.dim).child(timeLabel))
           )
       )
-      .when(Boolean(msg.text), (el) =>
-        el.child(
+      .when(Boolean(msg.text), (el) => {
+        const viewId = buildMessageViewId(msg, idx);
+        return el.child(
           isUser
-            ? div().w_full().min_w(0).whitespace_normal().text_size(13).text_color(t.foreground).child(msg.text)
+            ? div()
+                .w_full()
+                .min_w(0)
+                .whitespace_normal()
+                .text_size(13)
+                .text_color(t.foreground)
+                .child(
+                  TextView.html(viewId, formatPlainTextHtml(msg.text))
+                    .selectable(true)
+                    .on_selection_change((selection) => {
+                      this.activeSelection = updateSelectionState(this.activeSelection, {
+                        viewId,
+                        selection,
+                        isMarkdown: false,
+                        sourceText: msg.text
+                      });
+                    })
+                )
             : div()
                 .w_full()
                 .min_w(0)
                 .whitespace_normal()
                 .child(
-                  TextView.markdown(`coco-md-${idx}-${msg.id}`, msg.text)
+                  TextView.markdown(viewId, msg.text)
                     .raw_html(false)
                     .selectable(true)
+                    .on_selection_change((selection) => {
+                      this.activeSelection = updateSelectionState(this.activeSelection, {
+                        viewId,
+                        selection,
+                        isMarkdown: true,
+                        sourceText: msg.text
+                      });
+                    })
                 )
-        )
-      )
+        );
+      })
       .when(!msg.text && toolChips.length > 0, (el) =>
         el.child(div().text_size(12).text_color(t.muted).child("Working with tools…"))
       )
