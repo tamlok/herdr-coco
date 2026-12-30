@@ -375,63 +375,63 @@ export default class Coco extends View {
     const gen = ++this.loadGen;
     const startedAt = Date.now();
     this.refreshInFlight = true;
-
-    const ctx = this.readLiveContext();
-    const statusChanged =
-      this.lastContextKey !== null &&
-      this.lastContextKey === ctx.key &&
-      this.lastAgentStatus !== null &&
-      ctx.agentStatus !== this.lastAgentStatus;
-    const contextChanged = this.syncContext(ctx);
-    const effectiveSource =
-      statusChanged && source === "timer" && this.activeSession?.filePath ? "watch-active" : source;
-
-    if (!ctx.cwd || !ctx.activeProvider) {
-      if (gen !== this.loadGen) {
-        this.logger?.log("refresh.cancelled", {
-          gen,
-          loadGen: this.loadGen,
-          source,
-          trigger,
-          durationMs: Date.now() - startedAt,
-          stage: "empty-context"
-        });
-        return;
-      }
-      const hadState = Boolean(this.activeSession || this.thread || this.error || this.loading || this.watchedDir);
-      this.activeSession = null;
-      this.thread = null;
-      this.error = null;
-      this.loading = false;
-      this.lastThreadId = null;
-      this.lastReconcileAt = 0;
-      this.refreshInFlight = false;
-      this.pendingRefresh = null;
-      this.activeSelection = null;
-      this.copiedBubbleKey = null;
-      this.copiedBubbleGen += 1;
-      this.stopWatch();
-      if (hadState || contextChanged || trigger === "button" || trigger === "init") {
-        this.logger?.log("refresh.empty_context", {
-          gen,
-          source,
-          trigger,
-          ...contextLogFields(ctx),
-          hadState,
-          contextChanged
-        });
-      }
-      if (hadState || contextChanged) cx.notify();
-      return;
-    }
-
-    const wasNearBottom = forceScroll || contextChanged || this.isNearBottom();
-    if (showLoading) {
-      this.loading = true;
-      cx.notify();
-    }
+    let ctx = null;
 
     try {
+      ctx = this.readLiveContext();
+      const statusChanged =
+        this.lastContextKey !== null &&
+        this.lastContextKey === ctx.key &&
+        this.lastAgentStatus !== null &&
+        ctx.agentStatus !== this.lastAgentStatus;
+      const contextChanged = this.syncContext(ctx);
+      const effectiveSource =
+        statusChanged && source === "timer" && this.activeSession?.filePath ? "watch-active" : source;
+
+      if (!ctx.cwd || !ctx.activeProvider) {
+        if (gen !== this.loadGen) {
+          this.logger?.log("refresh.cancelled", {
+            gen,
+            loadGen: this.loadGen,
+            source,
+            trigger,
+            durationMs: Date.now() - startedAt,
+            stage: "empty-context"
+          });
+          return;
+        }
+        const hadState = Boolean(this.activeSession || this.thread || this.error || this.loading || this.watchedDir);
+        this.activeSession = null;
+        this.thread = null;
+        this.error = null;
+        this.loading = false;
+        this.lastThreadId = null;
+        this.lastReconcileAt = 0;
+        this.pendingRefresh = null;
+        this.activeSelection = null;
+        this.copiedBubbleKey = null;
+        this.copiedBubbleGen += 1;
+        this.stopWatch();
+        if (hadState || contextChanged || trigger === "button" || trigger === "init") {
+          this.logger?.log("refresh.empty_context", {
+            gen,
+            source,
+            trigger,
+            ...contextLogFields(ctx),
+            hadState,
+            contextChanged
+          });
+        }
+        if (hadState || contextChanged) cx.notify();
+        return;
+      }
+
+      const wasNearBottom = forceScroll || contextChanged || this.isNearBottom();
+      if (showLoading) {
+        this.loading = true;
+        cx.notify();
+      }
+
       const now = Date.now();
       const result = await refreshActiveSession(
         ctx,
@@ -659,44 +659,55 @@ export default class Coco extends View {
 
     if (!checking() && this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
       this.syncContext(ctx);
-      this.scheduleRefresh(cx, {
-        forceScroll: true,
-        urgent: true,
-        showLoading: true,
-        forceRediscover: true,
-        source: "manual",
-        trigger: "context-change"
+      const expectedGen = ++this.loadGen;
+      this.refreshInFlight = false;
+      this.loading = Boolean(ctx.cwd && ctx.activeProvider);
+      cx.timer.after(0, (innerCx) => {
+        if (this.loadGen !== expectedGen) return;
+        this.scheduleRefresh(innerCx, {
+          forceScroll: true,
+          urgent: true,
+          showLoading: false,
+          forceRediscover: true,
+          source: "manual",
+          trigger: "context-change"
+        });
       });
     } else if (!checking() && this.lastAgentStatus !== null && ctx.agentStatus !== this.lastAgentStatus) {
       const prevStatus = this.lastAgentStatus;
       this.lastAgentStatus = ctx.agentStatus;
+      const expectedContextKey = this.lastContextKey;
       this.logger?.log("status.change", {
         from: prevStatus,
         to: ctx.agentStatus,
         hasActiveSession: Boolean(this.activeSession?.filePath),
         refreshInFlight: this.refreshInFlight
       });
-      if (this.activeSession?.filePath) {
-        this.scheduleRefresh(cx, {
-          forceScroll: false,
-          urgent: false,
-          showLoading: false,
-          forceRediscover: false,
-          source: "watch-active",
-          trigger: "status-change",
-          activeFilePath: this.activeSession.filePath
-        });
-      } else if (this.refreshInFlight && ctx.cwd && ctx.activeProvider) {
-        this.scheduleRefresh(cx, {
-          forceScroll: false,
-          urgent: false,
-          showLoading: false,
-          forceRediscover: false,
-          source: "watch-active",
-          trigger: "status-change",
-          activeFilePath: null
-        });
-      }
+      cx.timer.after(0, (innerCx) => {
+        if (this.lastContextKey !== expectedContextKey) return;
+        const activeFilePath = this.activeSession?.filePath || null;
+        if (activeFilePath) {
+          this.scheduleRefresh(innerCx, {
+            forceScroll: false,
+            urgent: false,
+            showLoading: false,
+            forceRediscover: false,
+            source: "watch-active",
+            trigger: "status-change",
+            activeFilePath
+          });
+        } else if (this.refreshInFlight && ctx.cwd && ctx.activeProvider) {
+          this.scheduleRefresh(innerCx, {
+            forceScroll: false,
+            urgent: false,
+            showLoading: false,
+            forceRediscover: false,
+            source: "watch-active",
+            trigger: "status-change",
+            activeFilePath: null
+          });
+        }
+      });
     }
     return v_flex()
       .id("coco-root")
