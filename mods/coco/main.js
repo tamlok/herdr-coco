@@ -46,6 +46,7 @@ import {
   reconcileSelectionWithThread,
   updateSelectionState
 } from "./selection.js";
+import { createContextCache } from "./cache.js";
 
 function isNotFoundError(err) {
   const code = err?.code;
@@ -161,6 +162,8 @@ export default class Coco extends View {
     this.activeSelection = null;
     this.copiedBubbleKey = null;
     this.copiedBubbleGen = 0;
+    this.needsContinuation = false;
+    this.contextCache = createContextCache({ maxEntries: 12 });
     this.logger = createCocoLogger({
       appHomeDir: appHome(),
       fsAdapter: herdrFsAdapter,
@@ -302,22 +305,35 @@ export default class Coco extends View {
   }
 
   syncContext(ctx) {
-    const changed = this.lastContextKey !== null && this.lastContextKey !== ctx.key;
+    const prevKey = this.lastContextKey;
+    const changed = prevKey !== null && prevKey !== ctx.key;
     this.lastContextKey = ctx.key;
     this.lastAgentStatus = ctx.agentStatus;
+    let cacheRestored = false;
     if (changed) {
       const prevActiveFile = this.activeSession?.filePath || null;
       const prevSessionId = this.activeSession?.id || null;
+      if (prevKey && this.activeSession && this.thread) {
+        this.contextCache.set(prevKey, {
+          activeSession: this.activeSession,
+          thread: this.thread,
+          cachedAt: Date.now()
+        });
+      }
+      const cached = ctx.key ? this.contextCache.get(ctx.key) : null;
+      cacheRestored = Boolean(cached);
       this.logger?.log("context.change", {
         ...contextLogFields(ctx),
-        prevSessionId
+        prevSessionId,
+        cacheRestored
       });
-      this.activeSession = null;
-      this.thread = null;
+      this.activeSession = cached ? cached.activeSession : null;
+      this.thread = cached ? cached.thread : null;
       this.error = null;
-      this.lastThreadId = null;
+      this.lastThreadId = cached?.thread?.id || null;
       this.lastReconcileAt = 0;
       this.pendingRefresh = null;
+      this.needsContinuation = false;
       this.activeSelection = null;
       this.copiedBubbleKey = null;
       this.copiedBubbleGen += 1;
@@ -326,7 +342,7 @@ export default class Coco extends View {
       }
       this.stopWatch();
     }
-    return changed;
+    return { changed, cacheRestored };
   }
 
   isNearBottom() {
@@ -345,7 +361,8 @@ export default class Coco extends View {
       source = "manual",
       trigger = source,
       activeFilePath = null,
-      isContinuation = false
+      isContinuation = false,
+      revalidateRecent = null
     } = options;
     if (!urgent && this.refreshInFlight) {
       this.pendingRefresh = mergePendingRefresh(this.pendingRefresh, {
@@ -367,11 +384,30 @@ export default class Coco extends View {
       this.pendingRefresh = null;
     }
     cx.spawn(async (cx) => {
-      await this.refreshNow(cx, { forceScroll, showLoading, forceRediscover, source, trigger, isContinuation });
+      await this.refreshNow(cx, {
+        forceScroll,
+        showLoading,
+        forceRediscover,
+        source,
+        trigger,
+        isContinuation,
+        revalidateRecent
+      });
     });
   }
 
-  async refreshNow(cx, { forceScroll = false, showLoading = false, forceRediscover = false, source = "manual", trigger = source, isContinuation = false } = {}) {
+  async refreshNow(
+    cx,
+    {
+      forceScroll = false,
+      showLoading = false,
+      forceRediscover = false,
+      source = "manual",
+      trigger = source,
+      isContinuation = false,
+      revalidateRecent = null
+    } = {}
+  ) {
     const gen = ++this.loadGen;
     const startedAt = Date.now();
     this.refreshInFlight = true;
@@ -384,10 +420,9 @@ export default class Coco extends View {
         this.lastContextKey === ctx.key &&
         this.lastAgentStatus !== null &&
         ctx.agentStatus !== this.lastAgentStatus;
-      const contextChanged = this.syncContext(ctx);
+      const { changed: contextChanged, cacheRestored } = this.syncContext(ctx);
       const effectiveSource =
         statusChanged && source === "timer" && this.activeSession?.filePath ? "watch-active" : source;
-
       if (!ctx.cwd || !ctx.activeProvider) {
         if (gen !== this.loadGen) {
           this.logger?.log("refresh.cancelled", {
@@ -408,6 +443,7 @@ export default class Coco extends View {
         this.lastThreadId = null;
         this.lastReconcileAt = 0;
         this.pendingRefresh = null;
+        this.needsContinuation = false;
         this.activeSelection = null;
         this.copiedBubbleKey = null;
         this.copiedBubbleGen += 1;
@@ -426,13 +462,23 @@ export default class Coco extends View {
         return;
       }
 
-      const wasNearBottom = forceScroll || contextChanged || this.isNearBottom();
-      if (showLoading) {
+      const wasNearBottom = forceScroll || (contextChanged && !cacheRestored) || this.isNearBottom();
+      if (cacheRestored) {
+        this.loading = false;
+        cx.notify();
+      } else if (showLoading) {
         this.loading = true;
         cx.notify();
       }
 
       const now = Date.now();
+      const effectiveContinuation = Boolean(isContinuation || (this.needsContinuation && effectiveSource === "timer"));
+      const effectiveRevalidateRecent =
+        typeof revalidateRecent === "boolean"
+          ? revalidateRecent
+          : cacheRestored
+            ? false
+            : null;
       const result = await refreshActiveSession(
         ctx,
         {
@@ -448,7 +494,8 @@ export default class Coco extends View {
           watchActive: this.watchActive,
           now,
           lastReconcileAt: this.lastReconcileAt,
-          isContinuation,
+          isContinuation: effectiveContinuation,
+          revalidateRecent: effectiveRevalidateRecent,
           isCancelled: () => gen !== this.loadGen
         }
       );
@@ -483,27 +530,37 @@ export default class Coco extends View {
       if (reconciled) {
         this.lastReconcileAt = now;
       }
-      const continueScanning = Boolean(!chosen && !complete);
-      const nextLoading = continueScanning;
+      const ranDiscovery = result.debug?.path === "discovery";
+      const continueScanning = ranDiscovery ? Boolean(!chosen && !complete) : Boolean(this.needsContinuation);
+      this.needsContinuation = continueScanning;
+      const keepRestoredThread = Boolean(ranDiscovery && continueScanning && this.activeSession && this.thread);
+      const nextActiveSession = keepRestoredThread ? this.activeSession : chosen;
+      const nextThread = keepRestoredThread ? this.thread : thread;
+      const nextLoading = Boolean(continueScanning && !nextThread);
+      if (chosen && thread) {
+        this.contextCache.set(ctx.key, { activeSession: chosen, thread, cachedAt: now });
+      } else if (!chosen && complete) {
+        this.contextCache.delete(ctx.key);
+      }
 
       const changed =
         contextChanged ||
-        !threadsEqual(this.thread, thread) ||
-        chosen?.id !== this.activeSession?.id ||
+        !threadsEqual(this.thread, nextThread) ||
+        nextActiveSession?.id !== this.activeSession?.id ||
         Boolean(this.error) ||
         this.loading !== nextLoading;
 
-      const switchedThread = thread?.id !== this.lastThreadId;
-      this.activeSession = chosen;
-      this.thread = thread;
+      const switchedThread = nextThread?.id !== this.lastThreadId;
+      this.activeSession = nextActiveSession;
+      this.thread = nextThread;
       this.error = null;
       this.loading = nextLoading;
-      this.activeSelection = switchedThread ? null : reconcileSelectionWithThread(this.activeSelection, thread);
+      this.activeSelection = switchedThread ? null : reconcileSelectionWithThread(this.activeSelection, nextThread);
       if (switchedThread) {
         this.copiedBubbleKey = null;
         this.copiedBubbleGen += 1;
       }
-      this.startWatch(chosen?.watchDir || null, cx);
+      this.startWatch(nextActiveSession?.watchDir || null, cx);
 
       this.logger?.log("refresh.done", {
         gen,
@@ -528,18 +585,18 @@ export default class Coco extends View {
         charsRead: result.debug?.charsRead,
         cacheHits: result.debug?.cacheHits,
         fastPathHit: result.debug?.fastPathHit,
-        chosenId: chosen?.id || null,
-        chosenFile: chosen?.filePath ? baseName(chosen.filePath) : null,
-        msgCount: thread?.messages?.length || 0
+        reusedReadText: result.debug?.reusedReadText,
+        chosenId: nextActiveSession?.id || null,
+        chosenFile: nextActiveSession?.filePath ? baseName(nextActiveSession.filePath) : null,
+        msgCount: nextThread?.messages?.length || 0
       });
 
       if (changed) {
-        const msgCount = thread?.messages?.length || 0;
-        const switchedThread = thread?.id !== this.lastThreadId;
+        const msgCount = nextThread?.messages?.length || 0;
         if (msgCount > 0 && (wasNearBottom || switchedThread)) {
           this.scroll.scroll_to_item(msgCount - 1);
         }
-        this.lastThreadId = thread?.id || null;
+        this.lastThreadId = nextThread?.id || null;
         cx.notify();
       }
       if (continueScanning) {
@@ -548,7 +605,7 @@ export default class Coco extends View {
           this.scheduleRefresh(innerCx, {
             forceScroll: false,
             urgent: false,
-            showLoading: true,
+            showLoading: !this.thread,
             forceRediscover: false,
             source: "timer",
             trigger: "continuation",
@@ -577,7 +634,13 @@ export default class Coco extends View {
         const queued = resolveQueuedRefresh(this.pendingRefresh, this.activeSession?.filePath);
         this.pendingRefresh = null;
         if (queued) {
-          this.scheduleRefresh(cx, { ...queued, urgent: false, trigger: `queued-${queued.source}` });
+          const carryContinuation = Boolean(this.needsContinuation && queued.source === "timer");
+          this.scheduleRefresh(cx, {
+            ...queued,
+            urgent: false,
+            isContinuation: carryContinuation || Boolean(queued.isContinuation),
+            trigger: carryContinuation ? "continuation" : `queued-${queued.source}`
+          });
         }
       }
     }
@@ -658,19 +721,20 @@ export default class Coco extends View {
     const ctx = this.readLiveContext();
 
     if (!checking() && this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
-      this.syncContext(ctx);
+      const { cacheRestored } = this.syncContext(ctx);
       const expectedGen = ++this.loadGen;
       this.refreshInFlight = false;
-      this.loading = Boolean(ctx.cwd && ctx.activeProvider);
+      this.loading = Boolean(ctx.cwd && ctx.activeProvider && !this.thread);
       cx.timer.after(0, (innerCx) => {
         if (this.loadGen !== expectedGen) return;
         this.scheduleRefresh(innerCx, {
-          forceScroll: true,
+          forceScroll: !cacheRestored,
           urgent: true,
           showLoading: false,
           forceRediscover: true,
           source: "manual",
-          trigger: "context-change"
+          trigger: "context-change",
+          revalidateRecent: cacheRestored ? false : null
         });
       });
     } else if (!checking() && this.lastAgentStatus !== null && ctx.agentStatus !== this.lastAgentStatus) {

@@ -111,7 +111,8 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
     revalidateRecent = false,
     maxScanChars = null,
     skipUncachedOlderThanKnown = false,
-    metaOut = null
+    metaOut = null,
+    readTextsOut = null
   } = options;
   if (isCancelled?.()) {
     if (metaOut) {
@@ -229,6 +230,9 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
         return { cancelled: false, entry: null };
       }
       dirCache?.set(file, entry);
+      if (readTextsOut) {
+        readTextsOut.set(normalizePath(filePath), text);
+      }
       return { cancelled: false, entry };
     };
     const refreshedThisPass = new Set();
@@ -481,11 +485,10 @@ export async function discoverSessionsForCwd(cwd, homeDir, fsAdapter, provider =
 }
 
 export async function loadSessionThread(session, fsAdapter, options = {}) {
-  const { isCancelled = null } = options;
+  const { isCancelled = null, prefetchedText = null } = options;
   if (!session?.filePath || isCancelled?.()) return null;
-  const text = await fsAdapter.readFile(session.filePath);
+  const text = typeof prefetchedText === "string" ? prefetchedText : await fsAdapter.readFile(session.filePath);
   if (text == null || isCancelled?.()) return null;
-
   if (session.provider === "omp") {
     return parseOmpSession(text, session);
   }
@@ -584,7 +587,8 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     isCancelled = null,
     invalidatePaths = null,
     isContinuation = false,
-    maxScanChars = DEFAULT_OMP_SCAN_CHAR_BUDGET
+    maxScanChars = DEFAULT_OMP_SCAN_CHAR_BUDGET,
+    revalidateRecent = null
   } = options;
   const activeSession = current?.activeSession || null;
   const currentThread = current?.thread || null;
@@ -606,6 +610,7 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
   if (
     source === "timer" &&
     !forceRediscover &&
+    !isContinuation &&
     !reconcileDue &&
     watchActive &&
     activeSession?.filePath &&
@@ -768,6 +773,14 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     cacheHits: 0,
     fastPathHit: false
   };
+  const readTexts = ctx.activeProvider === "omp" ? new Map() : null;
+  const shouldRevalidateRecent =
+    typeof revalidateRecent === "boolean"
+      ? revalidateRecent
+      : Boolean(
+          (forceRediscover && source === "manual") ||
+            (!activeSession?.filePath && source === "timer" && !isContinuation && reconcileDue)
+        );
   const discovered = await discoverSessionsForCwd(
     ctx.cwd,
     homeDir,
@@ -779,13 +792,13 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
       liveSessionId: ctx.liveSessionId,
       preferredFilePath: activeSession?.filePath || null,
       invalidatePaths,
-      revalidateRecent: Boolean(
-        (forceRediscover && source === "manual") ||
-          (!activeSession?.filePath && source === "timer" && !isContinuation && reconcileDue)
-      ),
+      revalidateRecent: shouldRevalidateRecent,
       maxScanChars,
-      skipUncachedOlderThanKnown: Boolean(activeSession?.filePath && source === "timer" && !forceRediscover),
-      metaOut: discoveryMeta
+      skipUncachedOlderThanKnown: Boolean(
+        activeSession?.filePath && source === "timer" && !forceRediscover && !isContinuation
+      ),
+      metaOut: discoveryMeta,
+      readTextsOut: readTexts
     }
   );
   if (discoveryMeta.cancelled || isCancelled?.()) {
@@ -805,7 +818,13 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     paneTitle: ctx.paneTitle,
     complete: discoveryMeta.complete
   });
-  const thread = chosen ? await loadSessionThread(chosen, fsAdapter, { isCancelled }) : null;
+  const prefetchedText =
+    chosen?.provider === "omp" && readTexts
+      ? readTexts.get(normalizePath(chosen.filePath)) ?? null
+      : null;
+  const thread = chosen
+    ? await loadSessionThread(chosen, fsAdapter, { isCancelled, prefetchedText })
+    : null;
   if (isCancelled?.()) {
     return {
       skipped: true,
@@ -829,7 +848,8 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
       filesRead: discoveryMeta.filesRead || 0,
       charsRead: discoveryMeta.charsRead || 0,
       cacheHits: discoveryMeta.cacheHits || 0,
-      fastPathHit: Boolean(discoveryMeta.fastPathHit)
+      fastPathHit: Boolean(discoveryMeta.fastPathHit),
+      reusedReadText: prefetchedText != null
     }
   };
 }

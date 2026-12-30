@@ -735,8 +735,9 @@ test("progressive OMP discovery skips oversized unrelated first file and finds o
     maxScanChars: 300
   });
   assert.equal(p2.activeSession?.id, "older-resumed");
+  assert.equal(p2.thread?.messages?.[0]?.text, "Hello");
   assert.equal(readCounts.get(fNew), 1);
-  assert.equal(readCounts.get(fOld), 2); // 1 discovery read + 1 thread load
+  assert.equal(readCounts.get(fOld), 1); // 1 discovery read reused by loadSessionThread
 });
 
 test("OMP liveSessionId filename fast path validates parsed header ID and falls back on disagreement", async () => {
