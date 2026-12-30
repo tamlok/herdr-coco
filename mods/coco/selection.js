@@ -94,3 +94,14 @@ export function getContextMenuDimensions(itemCount) {
     height: count > 0 ? MENU_PADDING * 2 + count * MENU_ROW_HEIGHT + 2 : 0
   };
 }
+
+export function formatBubbleMarkdown(msg, toolChips = []) {
+  if (typeof msg?.text === "string" && msg.text.length > 0) {
+    return msg.text;
+  }
+  if (Array.isArray(toolChips) && toolChips.length > 0) {
+    const list = toolChips.map((chip) => `- \`${chip}\``).join("\n");
+    return `Working with tools…\n\n${list}`;
+  }
+  return "";
+}

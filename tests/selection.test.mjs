@@ -4,6 +4,7 @@ import {
   buildMessageViewId,
   buildThreadContextMenuItems,
   extractMarkdownSelection,
+  formatBubbleMarkdown,
   formatPlainTextHtml,
   getContextMenuDimensions,
   reconcileSelectionWithThread,
@@ -134,6 +135,17 @@ test("reconcileSelectionWithThread preserves selection across unrelated appends 
   assert.equal(reconcileSelectionWithThread(sel, null), null);
 });
 
+
+test("formatBubbleMarkdown returns raw markdown for text bubbles and markdown fallback for tool-only bubbles", () => {
+  const md = "Here is **bold** and:\n```js\nconsole.log(1);\n```";
+  assert.equal(formatBubbleMarkdown({ role: "assistant", text: md }, ["read x2"]), md);
+  assert.equal(formatBubbleMarkdown({ role: "user", text: "plain **text**" }, []), "plain **text**");
+  assert.equal(
+    formatBubbleMarkdown({ role: "assistant", text: "" }, ["read x2", "edit"]),
+    "Working with tools…\n\n- `read x2`\n- `edit`"
+  );
+  assert.equal(formatBubbleMarkdown({ role: "assistant", text: "" }, []), "");
+});
 test("getContextMenuDimensions scales height with item count", () => {
   assert.deepEqual(getContextMenuDimensions(0), { width: 196, height: 0 });
   assert.deepEqual(getContextMenuDimensions(1), { width: 196, height: 42 });

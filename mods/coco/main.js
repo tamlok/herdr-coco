@@ -40,6 +40,7 @@ import { classifyLogError, createCocoLogger } from "./logger.js";
 import {
   buildMessageViewId,
   buildThreadContextMenuItems,
+  formatBubbleMarkdown,
   formatPlainTextHtml,
   getContextMenuDimensions,
   reconcileSelectionWithThread,
@@ -158,6 +159,8 @@ export default class Coco extends View {
     this.lastThreadId = null;
     this.lastAgentStatus = null;
     this.activeSelection = null;
+    this.copiedBubbleKey = null;
+    this.copiedBubbleGen = 0;
     this.logger = createCocoLogger({
       appHomeDir: appHome(),
       fsAdapter: herdrFsAdapter,
@@ -316,6 +319,8 @@ export default class Coco extends View {
       this.lastReconcileAt = 0;
       this.pendingRefresh = null;
       this.activeSelection = null;
+      this.copiedBubbleKey = null;
+      this.copiedBubbleGen += 1;
       if (prevActiveFile) {
         invalidateOmpCachePaths(herdrFsAdapter, [prevActiveFile]);
       }
@@ -403,6 +408,8 @@ export default class Coco extends View {
       this.refreshInFlight = false;
       this.pendingRefresh = null;
       this.activeSelection = null;
+      this.copiedBubbleKey = null;
+      this.copiedBubbleGen += 1;
       this.stopWatch();
       if (hadState || contextChanged || trigger === "button" || trigger === "init") {
         this.logger?.log("refresh.empty_context", {
@@ -492,7 +499,10 @@ export default class Coco extends View {
       this.error = null;
       this.loading = nextLoading;
       this.activeSelection = switchedThread ? null : reconcileSelectionWithThread(this.activeSelection, thread);
-
+      if (switchedThread) {
+        this.copiedBubbleKey = null;
+        this.copiedBubbleGen += 1;
+      }
       this.startWatch(chosen?.watchDir || null, cx);
 
       this.logger?.log("refresh.done", {
@@ -571,6 +581,19 @@ export default class Coco extends View {
         }
       }
     }
+  }
+
+  copyBubbleMessage(copyKey, text, cx) {
+    if (typeof text !== "string" || text.length === 0) return;
+    cx?.write_to_clipboard?.(text);
+    this.copiedBubbleKey = copyKey;
+    const gen = ++this.copiedBubbleGen;
+    cx?.notify?.();
+    cx?.timer?.after(1500, (innerCx) => {
+      if (this.copiedBubbleGen !== gen) return;
+      this.copiedBubbleKey = null;
+      innerCx.notify();
+    });
   }
 
   openThreadContextMenu(e, cx) {
@@ -841,6 +864,9 @@ export default class Coco extends View {
     const isUser = msg.role === "user";
     const timeLabel = formatTime(msg.timestamp);
     const toolChips = summarizeTools(msg.tools);
+    const viewId = buildMessageViewId(msg, idx);
+    const bubbleMarkdown = formatBubbleMarkdown(msg, toolChips);
+    const isCopied = this.copiedBubbleKey === viewId;
     const sender = isUser
       ? "You"
       : msg.model
@@ -878,7 +904,6 @@ export default class Coco extends View {
           )
       )
       .when(Boolean(msg.text), (el) => {
-        const viewId = buildMessageViewId(msg, idx);
         return el.child(
           isUser
             ? div()
@@ -921,28 +946,55 @@ export default class Coco extends View {
       .when(!msg.text && toolChips.length > 0, (el) =>
         el.child(div().text_size(12).text_color(t.muted).child("Working with tools…"))
       )
-      .when(toolChips.length > 0, (el) =>
+      .when(toolChips.length > 0 || Boolean(bubbleMarkdown), (el) =>
         el.child(
           h_flex()
-            .flex_wrap()
-            .gap(4)
-            .children(
-              toolChips.map((chip) =>
+            .w_full()
+            .min_w(0)
+            .items_end()
+            .justify_between()
+            .gap(8)
+            .child(
+              toolChips.length > 0
+                ? h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .flex_wrap()
+                    .gap(4)
+                    .children(
+                      toolChips.map((chip) =>
+                        div()
+                          .px(6)
+                          .py(2)
+                          .rounded(4)
+                          .text_size(10)
+                          .bg(t.surface)
+                          .border(1)
+                          .border_color(t.border)
+                          .text_color(t.muted)
+                          .child(chip)
+                      )
+                    )
+                : div().flex_1()
+            )
+            .when(Boolean(bubbleMarkdown), (el) =>
+              el.child(
                 div()
+                  .id(`coco-copy-msg-${idx}-${msg.id}`)
+                  .flex_none()
                   .px(6)
                   .py(2)
                   .rounded(4)
                   .text_size(10)
-                  .bg(t.surface)
-                  .border(1)
-                  .border_color(t.border)
-                  .text_color(t.muted)
-                  .child(chip)
+                  .text_color(isCopied ? t.accent : t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .on_click((_e, cx) => this.copyBubbleMessage(viewId, bubbleMarkdown, cx))
+                  .child(isCopied ? "Copied" : "Copy")
               )
             )
         )
       );
-
     return h_flex()
       .w_full()
       .min_w(0)
