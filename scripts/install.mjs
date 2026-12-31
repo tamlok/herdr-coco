@@ -247,7 +247,7 @@ export function patchSheetSideAgentsSource(source) {
     /import \{ agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions \} from "herdr";/,
     [
       'import * as fs from "fs/promises";',
-      'import { agents, terminals, panes, focused, spaces, hc, home, run, shared, setAgentOrder, window, layoutOptions } from "herdr";',
+      'import { agents, appHome, exec, terminals, panes, focused, spaces, hc, home, run, shared, setAgentOrder, window, layoutOptions } from "herdr";',
       'import {',
       '  buildProvisionalPinnedRecord,',
       '  buildResumeTabArgs,',
@@ -278,7 +278,7 @@ export function patchSheetSideAgentsSource(source) {
     [
       "this.restoringPins = new Set();",
       "    this.cx = cx;",
-      "    this.fsAdapter = createFsAdapter(fs);",
+      '    this.fsAdapter = createFsAdapter(fs, { exec, appHome, getSleep: () => (typeof this.cx?.sleep === "function" ? (ms) => this.cx.sleep(ms) : null) });',
       "    this.pinnedSessions = persist ? loadPinnedSessions(localStorage) : [];",
       "    this.reconciledInitialPins = false;",
       "    this.previouslyPinnedLive = new Set();",
@@ -937,7 +937,7 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
   await copyDir(sheetSideSrc, cocoSideDest);
   const cocoSideHelperDest = path.join(cocoSideDest, "coco");
   await fs.mkdir(cocoSideHelperDest, { recursive: true });
-  for (const helperFile of ["sessions.js", "loader.js", "pinned-sessions.js"]) {
+  for (const helperFile of ["sessions.js", "loader.js", "pinned-sessions.js", "fs-fallback.js"]) {
     await fs.copyFile(path.join(cocoSrc, helperFile), path.join(cocoSideHelperDest, helperFile));
   }
   await copyDir(path.join(cocoSrc, "parsers"), path.join(cocoSideHelperDest, "parsers"));

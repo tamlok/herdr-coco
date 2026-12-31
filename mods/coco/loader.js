@@ -1,6 +1,6 @@
 import {
   baseName,
-  encodeOmpCwd,
+  encodeOmpCwdCandidates,
   isPathWithin,
   normalizePath,
   parseTimestampMs,
@@ -50,7 +50,7 @@ function getOmpDirState(fsAdapter, dirPath) {
   const key = normalizePath(dirPath);
   let state = byDir.get(key);
   if (!state) {
-    state = { gen: 0, entries: new Map(), fileGens: new Map() };
+    state = { gen: 0, entries: new Map(), fileGens: new Map(), knownHeaderIds: new Map() };
     byDir.set(key, state);
   }
   return state;
@@ -103,7 +103,7 @@ function buildOmpSession(entry, normCwd) {
   };
 }
 
-async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, options = {}) {
+async function discoverOmpSessions(normCwd, encodedTargets, homeDir, fsAdapter, options = {}) {
   const {
     isCancelled = null,
     liveSessionId = null,
@@ -145,9 +145,12 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
     return [];
   }
 
-  const targetLower = encodedTarget.toLowerCase();
+  const targetList = Array.isArray(encodedTargets) ? encodedTargets : [encodedTargets];
+  const targetSet = new Set(
+    targetList.map((t) => String(t || "").toLowerCase()).filter(Boolean)
+  );
   const matchingDirs = dirEntries.filter(
-    (entry) => entry.isDirectory && entry.name.toLowerCase() === targetLower
+    (entry) => entry.isDirectory && targetSet.has(entry.name.toLowerCase())
   );
 
   const invalidSet = new Set();
@@ -168,6 +171,7 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
   let totalCharsRead = 0;
   let cacheHits = 0;
   let fastPathHit = false;
+  const dirListings = [];
   for (const dir of matchingDirs) {
     if (isCancelled?.()) {
       if (metaOut) {
@@ -188,94 +192,185 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
     const jsonlFiles = files
       .filter((f) => f.endsWith(".jsonl"))
       .sort((a, b) => b.localeCompare(a));
-    const fileSet = new Set(jsonlFiles);
     const dirState = getOmpDirState(fsAdapter, dirPath);
     const dirCache = dirState?.entries || null;
-    const normDirPath = normalizePath(dirPath);
+    dirListings.push({
+      dir,
+      dirPath,
+      jsonlFiles,
+      dirState,
+      dirCache,
+      refreshedThisPass: new Set()
+    });
+  }
 
-    if (dirState && dirCache) {
-      if (invalidSet.size > 0) {
-        invalidateOmpCachePaths(fsAdapter, invalidSet);
-      }
+  if (invalidSet.size > 0 && dirListings.length > 0) {
+    invalidateOmpCachePaths(fsAdapter, invalidSet);
+  }
+  for (const { jsonlFiles, dirState, dirCache } of dirListings) {
+    const fileSet = new Set(jsonlFiles);
+    if (dirCache) {
       for (const cachedName of dirCache.keys()) {
         if (!fileSet.has(cachedName)) {
           dirCache.delete(cachedName);
         }
       }
     }
-
-    const readAndCache = async (file, { countBudget = true } = {}) => {
-      if (isCancelled?.()) return { cancelled: true, entry: null };
-      const fileLower = file.toLowerCase();
-      const startDirGen = dirState?.gen ?? 0;
-      const startFileGen = dirState?.fileGens.get(fileLower) ?? 0;
-      const filePath = joinPath(dirPath, file);
-      const text = await fsAdapter.readFile(filePath);
-      if (isCancelled?.()) return { cancelled: true, entry: null };
-      if (text == null) {
-        if (dirState && dirState.gen === startDirGen && (dirState.fileGens.get(fileLower) ?? 0) === startFileGen) {
-          dirCache?.delete(file);
-        }
-        return { cancelled: false, entry: null };
-      }
-      totalFilesRead += 1;
-      totalCharsRead += text.length;
-      if (countBudget) {
-        charsRead += text.length;
-      }
-      const fallbackId = parseOmpFilenameId(file);
-      const header = parseOmpHeader(text, "");
-      const entry = { header, fallbackId, filePath, watchDir: dirPath, file };
-      const isFresh =
-        !dirState ||
-        (dirState.gen === startDirGen && (dirState.fileGens.get(fileLower) ?? 0) === startFileGen);
-      if (!isFresh) {
-        return { cancelled: false, entry: null };
-      }
-      dirCache?.set(file, entry);
-      if (readTextsOut) {
-        readTextsOut.set(normalizePath(filePath), text);
-      }
-      return { cancelled: false, entry };
-    };
-    const refreshedThisPass = new Set();
-
-    // Authoritative liveSessionId filename fast path: validate parsed header + CWD before accepting.
-    if (liveSessionId && matchingDirs.length === 1) {
-      const needle = liveSessionId.trim().toLowerCase();
-      const idMatches = jsonlFiles.filter((f) => parseOmpFilenameId(f).toLowerCase() === needle);
-      if (idMatches.length === 1) {
-        const file = idMatches[0];
-        const filePath = joinPath(dirPath, file);
-        const res = await readAndCache(file, { countBudget: false });
-        if (res.cancelled) {
-          if (metaOut) {
-            metaOut.complete = false;
-            metaOut.cancelled = true;
-          }
-          return [];
-        }
-        const entry = res.entry;
-        if (entry) refreshedThisPass.add(file);
-        const candidate = buildOmpSession(entry, normCwd);
-        const parsedId = String(entry?.header?.id || "").toLowerCase();
-        if (candidate && parsedId === needle) {
-          fastPathHit = true;
-          if (metaOut) {
-            metaOut.complete = true;
-            metaOut.cancelled = false;
-            metaOut.filesRead = totalFilesRead;
-            metaOut.charsRead = totalCharsRead;
-            metaOut.cacheHits = cacheHits;
-            metaOut.fastPathHit = true;
-          }
-          return [candidate];
+    if (dirState?.knownHeaderIds) {
+      for (const knownName of dirState.knownHeaderIds.keys()) {
+        if (!fileSet.has(knownName)) {
+          dirState.knownHeaderIds.delete(knownName);
         }
       }
     }
+  }
+
+  // Snapshot known matching header IDs (including those preserved across external invalidation).
+  const liveIdNeedle = liveSessionId ? liveSessionId.trim().toLowerCase() : "";
+  const preInvalidLiveIdHits = [];
+  if (liveIdNeedle) {
+    for (const listing of dirListings) {
+      for (const file of listing.jsonlFiles) {
+        const filenameMatches = parseOmpFilenameId(file).toLowerCase() === liveIdNeedle;
+        const cached = listing.dirCache?.get(file);
+        const knownId = cached?.header?.id || listing.dirState?.knownHeaderIds?.get(file) || "";
+        const cachedHeaderMatches = Boolean(knownId && String(knownId).toLowerCase() === liveIdNeedle);
+        if (!filenameMatches && !cachedHeaderMatches) continue;
+        const fileLower = file.toLowerCase();
+        preInvalidLiveIdHits.push({
+          listing,
+          file,
+          fileLower,
+          filenameMatches,
+          startDirGen: listing.dirState?.gen ?? 0,
+          startFileGen: listing.dirState?.fileGens.get(fileLower) ?? 0
+        });
+      }
+    }
+  }
+
+  const trackedLiveIdHits = [...preInvalidLiveIdHits];
+  let liveIdInvalidated = false;
+  const hasLiveIdHitGenerationConflict = () =>
+    liveIdInvalidated ||
+    trackedLiveIdHits.some(({ listing, fileLower, startDirGen, startFileGen }) => {
+      const dirState = listing.dirState;
+      if (!dirState) return false;
+      return dirState.gen !== startDirGen || (dirState.fileGens.get(fileLower) ?? 0) !== startFileGen;
+    });
+  const readAndCache = async (listing, file, { countBudget = true } = {}) => {
+    if (isCancelled?.()) return { cancelled: true, entry: null };
+    const { dirPath, dirState, dirCache } = listing;
+    const fileLower = file.toLowerCase();
+    const startDirGen = dirState?.gen ?? 0;
+    const startFileGen = dirState?.fileGens.get(fileLower) ?? 0;
+    const filePath = joinPath(dirPath, file);
+    const text = await fsAdapter.readFile(filePath);
+    if (isCancelled?.()) return { cancelled: true, entry: null };
+    if (text == null) {
+      if (dirState && dirState.gen === startDirGen && (dirState.fileGens.get(fileLower) ?? 0) === startFileGen) {
+        dirCache?.delete(file);
+      }
+      const knownId = dirState?.knownHeaderIds?.get(file) || "";
+      if (
+        liveIdNeedle &&
+        ((knownId && String(knownId).toLowerCase() === liveIdNeedle) ||
+          parseOmpFilenameId(file).toLowerCase() === liveIdNeedle)
+      ) {
+        liveIdInvalidated = true;
+      }
+      return { cancelled: false, entry: null };
+    }
+    totalFilesRead += 1;
+    totalCharsRead += text.length;
+    if (countBudget) {
+      charsRead += text.length;
+    }
+    const fallbackId = parseOmpFilenameId(file);
+    const header = parseOmpHeader(text, "");
+    const entry = { header, fallbackId, filePath, watchDir: dirPath, file };
+    const matchesLiveNeedle =
+      Boolean(liveIdNeedle) &&
+      ((header?.id && String(header.id).toLowerCase() === liveIdNeedle) ||
+        fallbackId.toLowerCase() === liveIdNeedle);
+    const isFresh =
+      !dirState ||
+      (dirState.gen === startDirGen && (dirState.fileGens.get(fileLower) ?? 0) === startFileGen);
+    if (!isFresh) {
+      if (matchesLiveNeedle) {
+        liveIdInvalidated = true;
+      }
+      return { cancelled: false, entry: null };
+    }
+    if (matchesLiveNeedle) {
+      trackedLiveIdHits.push({
+        listing,
+        file,
+        fileLower,
+        filenameMatches: fallbackId.toLowerCase() === liveIdNeedle,
+        startDirGen,
+        startFileGen
+      });
+    }
+    dirCache?.set(file, entry);
+    if (dirState?.knownHeaderIds) {
+      if (header?.id) {
+        dirState.knownHeaderIds.set(file, String(header.id));
+      } else {
+        dirState.knownHeaderIds.delete(file);
+      }
+    }
+    if (readTextsOut) {
+      readTextsOut.set(normalizePath(filePath), text);
+    }
+    return { cancelled: false, entry };
+  };
+
+  // Authoritative liveSessionId lookup across all matching directories before normal scanning.
+  // Revalidate every filename match and pre-invalidation cached-header match independently;
+  // only take the 1-read fast path when there is a single total hit AND it matched by filename.
+  if (preInvalidLiveIdHits.length > 0) {
+    const verifiedLiveCandidates = [];
+    for (const { listing, file } of preInvalidLiveIdHits) {
+      const res = await readAndCache(listing, file, { countBudget: false });
+      if (res.cancelled) {
+        if (metaOut) {
+          metaOut.complete = false;
+          metaOut.cancelled = true;
+        }
+        return [];
+      }
+      const entry = res.entry;
+      if (entry) listing.refreshedThisPass.add(file);
+      const candidate = buildOmpSession(entry, normCwd);
+      const parsedId = String(entry?.header?.id || "").toLowerCase();
+      if (candidate && parsedId === liveIdNeedle) {
+        verifiedLiveCandidates.push(candidate);
+      }
+    }
+    if (
+      preInvalidLiveIdHits.length === 1 &&
+      preInvalidLiveIdHits[0].filenameMatches &&
+      verifiedLiveCandidates.length === 1 &&
+      !hasLiveIdHitGenerationConflict()
+    ) {
+      fastPathHit = true;
+      if (metaOut) {
+        metaOut.complete = true;
+        metaOut.cancelled = false;
+        metaOut.filesRead = totalFilesRead;
+        metaOut.charsRead = totalCharsRead;
+        metaOut.cacheHits = cacheHits;
+        metaOut.fastPathHit = true;
+      }
+      return [verifiedLiveCandidates[0]];
+    }
+  }
+
+  for (const listing of dirListings) {
+    const { dirPath, jsonlFiles, dirCache, refreshedThisPass } = listing;
 
     // Refresh explicitly invalidated files, and (within the newest window) untitled entries or manual refreshes.
-    const liveIdNeedle = liveSessionId ? liveSessionId.trim().toLowerCase() : "";
     for (let idx = 0; idx < jsonlFiles.length; idx += 1) {
       const file = jsonlFiles[idx];
       if (refreshedThisPass.has(file)) continue;
@@ -289,7 +384,7 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
       const untitledRecent = Boolean(inRecentWindow && cached && !cached.header?.title);
       const recentManual = Boolean(revalidateRecent && inRecentWindow && cached);
       if (!explicitlyInvalid && !matchesLiveId && !untitledRecent && !recentManual) continue;
-      const res = await readAndCache(file, { countBudget: false });
+      const res = await readAndCache(listing, file, { countBudget: false });
       if (res.cancelled) {
         if (metaOut) {
           metaOut.complete = false;
@@ -319,7 +414,7 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
         allComplete = false;
         break;
       }
-      const res = await readAndCache(file, { countBudget: true });
+      const res = await readAndCache(listing, file, { countBudget: true });
       if (res.cancelled) {
         if (metaOut) {
           metaOut.complete = false;
@@ -342,6 +437,19 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
       const session = buildOmpSession(entry, normCwd);
       if (session) sessions.push(session);
     }
+  }
+
+  if (liveIdNeedle && hasLiveIdHitGenerationConflict()) {
+    if (metaOut) {
+      metaOut.complete = false;
+      metaOut.truncated = truncated;
+      metaOut.cancelled = false;
+      metaOut.filesRead = totalFilesRead;
+      metaOut.charsRead = totalCharsRead;
+      metaOut.cacheHits = cacheHits;
+      metaOut.fastPathHit = false;
+    }
+    return [];
   }
 
   if (metaOut) {
@@ -486,7 +594,7 @@ export async function discoverSessionsForCwd(cwd, homeDir, fsAdapter, provider =
 
   let found = [];
   if (provider === "omp") {
-    found = await discoverOmpSessions(normCwd, encodeOmpCwd(cwd), homeDir, fsAdapter, options);
+    found = await discoverOmpSessions(normCwd, encodeOmpCwdCandidates(cwd, homeDir), homeDir, fsAdapter, options);
   } else if (provider === "copilot") {
     found = await discoverCopilotSessions(normCwd, homeDir, fsAdapter, options);
   } else {

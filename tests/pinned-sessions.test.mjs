@@ -1131,3 +1131,153 @@ test("contradicted verified pin revokes stale filePath on complete unmatched liv
   assert.equal(merged[0].idVerified, false);
   assert.deepEqual(buildResumeArgv(merged[0]), ["omp", "--resume", "auth-9"]);
 });
+
+test("resolvePinnedAgentSession preserves duplicate-ID ambiguity across modern and legacy OMP dirs for both live and post-exit resolution", async () => {
+  const homeDir = "C:/Users/tanle";
+  const cwd = "C:\\Users\\tanle\\study\\vnote-mobile";
+  const modernDir = `${homeDir}/.omp/agent/sessions/-study-vnote-mobile`;
+  const legacyDir = `${homeDir}/.omp/agent/sessions/--c--users-tanle-study-vnote-mobile--`;
+  const dupId = "01a2cc55-2f1f-736e-99d9-c674a09bb0ea";
+  const modernFile = `${modernDir}/2026-12-31T13-41-04-415Z_${dupId}.jsonl`;
+  const legacyFile = `${legacyDir}/2026-11-01T00-00-00-000Z_${dupId}.jsonl`;
+  const content = [
+    JSON.stringify({ type: "title", title: "UX: Redesign VNote Mobile UX", updatedAt: "2027-01-01T11:37:50.759Z" }),
+    JSON.stringify({ type: "session", id: dupId, cwd, timestamp: "2026-12-31T13:41:04.415Z" })
+  ].join("\n");
+
+  const fsAdapter = {
+    async readFile(p) {
+      if (p === modernFile || p === legacyFile) return content;
+      return null;
+    },
+    async readdir(p) {
+      if (p === modernDir) return [`2026-12-31T13-41-04-415Z_${dupId}.jsonl`];
+      if (p === legacyDir) return [`2026-11-01T00-00-00-000Z_${dupId}.jsonl`];
+      return [];
+    },
+    async readdirWithTypes(p) {
+      if (p === `${homeDir}/.omp/agent/sessions`) {
+        return [
+          { name: "-study-vnote-mobile", isDirectory: true },
+          { name: "--c--users-tanle-study-vnote-mobile--", isDirectory: true }
+        ];
+      }
+      return [];
+    }
+  };
+
+  const info = {
+    agent: { address: "t6", space_name: "vnote-mobile" },
+    provider: "omp",
+    cwd,
+    paneTitle: "π > UX: Redesign VNote Mobile UX",
+    liveSessionId: dupId,
+    launchSessionHint: null
+  };
+
+  // Live resolution must not pick an arbitrary file when two distinct files share the same authoritative ID.
+  const liveMeta = {};
+  const liveRes = await resolvePinnedAgentSession(info, homeDir, fsAdapter, null, 1000, { metaOut: liveMeta });
+  assert.equal(liveMeta.matched, false);
+  assert.equal(liveRes.resolved, false);
+  assert.equal(liveRes.filePath, null);
+
+  // Post-exit resolution must also preserve ambiguity and not pick an arbitrary file.
+  const postExitMeta = {};
+  const postExitRes = await resolvePinnedAgentSession(info, homeDir, fsAdapter, null, 2000, {
+    postExit: true,
+    metaOut: postExitMeta
+  });
+  assert.equal(postExitMeta.matched, false);
+  assert.equal(postExitRes.resolved, false);
+  assert.equal(postExitRes.filePath, null);
+});
+
+test("createFsAdapter returns empty/null for ENOENT and propagates non-ENOENT I/O errors", async () => {
+  const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  const enoent = Object.assign(new Error("no such file"), { code: "ENOENT" });
+
+  const missingAdapter = createFsAdapter({
+    async readdir() { throw enoent; },
+    async readFile() { throw enoent; }
+  });
+  assert.deepEqual(await missingAdapter.readdirWithTypes("/missing"), []);
+  assert.deepEqual(await missingAdapter.readdir("/missing"), []);
+  assert.equal(await missingAdapter.readFile("/missing/file.jsonl"), null);
+
+  const deniedAdapter = createFsAdapter({
+    async readdir() { throw eacces; },
+    async readFile() { throw eacces; }
+  });
+  await assert.rejects(() => deniedAdapter.readdirWithTypes("/denied"), /permission denied/);
+  await assert.rejects(() => deniedAdapter.readdir("/denied"), /permission denied/);
+  await assert.rejects(() => deniedAdapter.readFile("/denied/file.jsonl"), /permission denied/);
+});
+
+test("createFsAdapter uses resilient JSONL fallback so an oversized unrelated file does not abort pinned discovery", async () => {
+  const homeDir = "C:/Users/tanle";
+  const cwd = "C:\\Users\\tanle\\study\\vnote-mobile";
+  const modernDir = `${homeDir}/.omp/agent/sessions/-study-vnote-mobile`;
+  const oversizedFile = `${modernDir}/2026-12-31T23-00-00-000Z_big-unrelated.jsonl`;
+  const targetFile = `${modernDir}/2026-12-31T10-00-00-000Z_target-1.jsonl`;
+  const targetContent = [
+    JSON.stringify({ type: "title", title: "Target Mobile UX", updatedAt: "2026-12-31T11:00:00Z" }),
+    JSON.stringify({ type: "session", id: "target-1", cwd, timestamp: "2026-12-31T10:00:00Z" })
+  ].join("\n");
+  const oversizedCompacted = [
+    JSON.stringify({ type: "title", title: "Huge Unrelated", updatedAt: "2026-12-31T23:01:00Z" }),
+    JSON.stringify({ type: "session", id: "big-unrelated", cwd, timestamp: "2026-12-31T23:00:00Z" })
+  ].join("\n");
+
+  const adapter = createFsAdapter(
+    {
+      async readdir(dirPath, opts) {
+        if (dirPath === `${homeDir}/.omp/agent/sessions`) {
+          return opts?.withFileTypes
+            ? [{ name: "-study-vnote-mobile", isDirectory: () => true }]
+            : ["-study-vnote-mobile"];
+        }
+        if (dirPath === modernDir) {
+          return [
+            "2026-12-31T23-00-00-000Z_big-unrelated.jsonl",
+            "2026-12-31T10-00-00-000Z_target-1.jsonl"
+          ];
+        }
+        return [];
+      },
+      async readFile(filePath) {
+        if (filePath === oversizedFile) {
+          throw new Error("file is over the 2048K limit");
+        }
+        if (filePath === targetFile) {
+          return targetContent;
+        }
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      }
+    },
+    {
+      appHome: () => "C:/herdr-home",
+      exec: async (cmd, args) => {
+        assert.equal(cmd, "node");
+        assert.equal(args[0], "C:/herdr-home/mods/coco/read-jsonl.mjs");
+        assert.equal(args[1], oversizedFile);
+        return { code: 0, stdout: oversizedCompacted, stderr: "" };
+      }
+    }
+  );
+
+  const info = {
+    agent: { address: "t6", space_name: "vnote-mobile" },
+    provider: "omp",
+    cwd,
+    paneTitle: "π > Target Mobile UX",
+    liveSessionId: null,
+    launchSessionHint: null
+  };
+  const meta = {};
+  const res = await resolvePinnedAgentSession(info, homeDir, adapter, null, 1000, { metaOut: meta });
+  assert.equal(meta.matched, true);
+  assert.equal(res.resolved, true);
+  assert.equal(res.sessionId, "target-1");
+  assert.equal(res.filePath, targetFile);
+});

@@ -1185,3 +1185,447 @@ test("parseOmpEntries preserves full parity with parseJsonlLines including title
   assert.equal(actualSession.messages[1].model, 123);
   assert.deepEqual(actualSession.messages[1].tools, ["read"]);
 });
+
+test("discoverSessionsForCwd matches home-relative OMP session dir and preserves liveSessionId fast path and ambiguity across dual dirs", async () => {
+  const homeDir = "C:/Users/tanle";
+  const cwd = "C:\\Users\\tanle\\study\\vnote-mobile";
+  const modernDir = `${homeDir}/.omp/agent/sessions/-study-vnote-mobile`;
+  const legacyDir = `${homeDir}/.omp/agent/sessions/--c--users-tanle-study-vnote-mobile--`;
+
+  const makeFilesAndDirs = () => {
+    const files = new Map();
+    const modernFiles = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const day = String(10 + i).padStart(2, "0");
+      const fname = `2026-12-${day}T01-00-00-000Z_modern-${i}.jsonl`;
+      modernFiles.push({ name: fname, isDirectory: false });
+      files.set(
+        `${modernDir}/${fname}`,
+        [
+          JSON.stringify({ type: "title", title: `Modern ${i}`, updatedAt: `2026-12-${day}T01:01:00Z` }),
+          JSON.stringify({ type: "session", id: `modern-${i}`, cwd, timestamp: `2026-12-${day}T01:00:00Z` })
+        ].join("\n")
+      );
+    }
+
+    const targetId = "01a2cc55-2f1f-736e-99d9-c674a09bb0ea";
+    const oldTargetName = `2026-11-01T00-00-00-000Z_${targetId}.jsonl`;
+    const legacyFiles = [
+      { name: "2026-12-20T00-00-00-000Z_legacy-new-1.jsonl", isDirectory: false },
+      { name: "2026-12-19T00-00-00-000Z_legacy-new-2.jsonl", isDirectory: false },
+      { name: "2026-12-18T00-00-00-000Z_legacy-new-3.jsonl", isDirectory: false },
+      { name: oldTargetName, isDirectory: false }
+    ];
+    for (const f of legacyFiles) {
+      const id = f.name === oldTargetName ? targetId : f.name.split("_")[1].replace(".jsonl", "");
+      files.set(
+        `${legacyDir}/${f.name}`,
+        [
+          JSON.stringify({ type: "title", title: id === targetId ? "UX: Redesign VNote Mobile UX" : id, updatedAt: "2026-12-20T01:00:00Z" }),
+          JSON.stringify({ type: "session", id, cwd, timestamp: "2026-11-01T00:00:00Z" })
+        ].join("\n")
+      );
+    }
+
+    const dirs = new Map([
+      [`${homeDir}/.omp/agent/sessions`, [
+        { name: "-study-vnote-mobile", isDirectory: true },
+        { name: "--c--users-tanle-study-vnote-mobile--", isDirectory: true }
+      ]],
+      [modernDir, modernFiles],
+      [legacyDir, legacyFiles]
+    ]);
+    return { files, dirs, modernFiles, targetId };
+  };
+
+  const createAdapter = (files, dirs) => {
+    const readCounts = new Map();
+    return {
+      readCounts,
+      async readFile(p) {
+        readCounts.set(p, (readCounts.get(p) || 0) + 1);
+        return files.get(p) ?? null;
+      },
+      async readdir(p) {
+        return (dirs.get(p) || []).map((e) => e.name);
+      },
+      async readdirWithTypes(p) {
+        return dirs.get(p) || [];
+      }
+    };
+  };
+
+  // 1. Cold-cache authoritative liveSessionId fast path in the second directory reads only 1 file.
+  {
+    const { files, dirs, targetId } = makeFilesAndDirs();
+    const coldAdapter = createAdapter(files, dirs);
+    const meta = {};
+    const fastFound = await discoverSessionsForCwd(cwd, homeDir, coldAdapter, "omp", {
+      liveSessionId: targetId,
+      maxScanFiles: 2,
+      metaOut: meta
+    });
+    assert.equal(fastFound.length, 1);
+    assert.equal(fastFound[0].id, targetId);
+    assert.equal(meta.fastPathHit, true);
+    assert.equal(meta.complete, true);
+    assert.equal(meta.filesRead, 1);
+  }
+
+  // 2. Standard discovery finds both dirs; second pass with preferredFilePath in dir 1 reuses dir 1 cache (not evicted by dir 2).
+  {
+    const { files, dirs, modernFiles, targetId } = makeFilesAndDirs();
+    const fsAdapter = createAdapter(files, dirs);
+    const found = await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp");
+    assert.equal(found.length, 9);
+    assert.ok(found.some((s) => s.id === "modern-5"));
+    assert.ok(found.some((s) => s.id === targetId));
+
+    const preferred = `${modernDir}/2026-12-15T01-00-00-000Z_modern-5.jsonl`;
+    const meta2 = {};
+    await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp", {
+      preferredFilePath: preferred,
+      revalidateRecent: false,
+      metaOut: meta2
+    });
+    assert.equal(meta2.filesRead, 1);
+    assert.equal(meta2.cacheHits, 8);
+
+    // Subsequent pass with no invalidations must hit cache for the preferred file too (not evicted during dir 2).
+    const meta3 = {};
+    await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp", {
+      revalidateRecent: false,
+      metaOut: meta3
+    });
+    assert.equal(meta3.filesRead, 0);
+    assert.equal(meta3.cacheHits, 9);
+
+    // 3. Duplicate liveSessionId across modern and legacy dirs (modern copy beyond maxScanFiles) must NOT select either.
+    const dupName = `2026-11-02T00-00-00-000Z_${targetId}.jsonl`;
+    modernFiles.push({ name: dupName, isDirectory: false });
+    files.set(
+      `${modernDir}/${dupName}`,
+      [
+        JSON.stringify({ type: "title", title: "Duplicate", updatedAt: "2026-12-21T01:00:00Z" }),
+        JSON.stringify({ type: "session", id: targetId, cwd, timestamp: "2026-11-02T00:00:00Z" })
+      ].join("\n")
+    );
+    const dupMeta = {};
+    const dupFound = await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp", {
+      liveSessionId: targetId,
+      maxScanFiles: 2,
+      metaOut: dupMeta
+    });
+    assert.equal(dupMeta.fastPathHit, false);
+    assert.equal(
+      selectActiveSession(dupFound, { provider: "omp", liveSessionId: targetId, complete: dupMeta.complete }),
+      null
+    );
+  }
+
+  // 4. Warmed cache with differing filenames across modern and legacy dirs sharing the same authoritative header ID
+  //    must NOT take the fast path or select either, even when the alternate file is preferredFilePath or explicitly invalidated.
+  {
+    const { files, dirs, modernFiles, targetId } = makeFilesAndDirs();
+    const altName = "2026-11-03T00-00-00-000Z_other-filename.jsonl";
+    const altPath = `${modernDir}/${altName}`;
+    modernFiles.push({ name: altName, isDirectory: false });
+    files.set(
+      altPath,
+      [
+        JSON.stringify({ type: "title", title: "Alt Filename Same Header ID", updatedAt: "2026-12-22T01:00:00Z" }),
+        JSON.stringify({ type: "session", id: targetId, cwd, timestamp: "2026-11-03T00:00:00Z" })
+      ].join("\n")
+    );
+    const fsAdapter = createAdapter(files, dirs);
+    // Warm cache across both directories.
+    await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp");
+
+    for (const step of [
+      { opts: {} },
+      { opts: { preferredFilePath: altPath } },
+      { opts: { invalidatePaths: [altPath] } },
+      { preInvalidate: [altPath], opts: {} },
+      { preInvalidate: [modernDir], opts: {} }
+    ]) {
+      if (step.preInvalidate) {
+        invalidateOmpCachePaths(fsAdapter, step.preInvalidate);
+      }
+      const meta = {};
+      const found = await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp", {
+        liveSessionId: targetId,
+        maxScanFiles: 2,
+        metaOut: meta,
+        ...step.opts
+      });
+      assert.equal(meta.fastPathHit, false);
+      assert.equal(found.filter((s) => s.id === targetId && s.idFromHeader).length, 2);
+      assert.equal(
+        selectActiveSession(found, { provider: "omp", liveSessionId: targetId, complete: meta.complete }),
+        null
+      );
+    }
+  }
+
+  // 5. Cached-header-only match (no filename match) must NOT bypass normal discovery when a new non-filename duplicate appears.
+  {
+    const { files, dirs, modernFiles } = makeFilesAndDirs();
+    const customId = "99999999-1111-2222-3333-444444444444";
+    const firstAlt = "2026-12-16T00-00-00-000Z_custom-a.jsonl";
+    modernFiles.push({ name: firstAlt, isDirectory: false });
+    files.set(
+      `${modernDir}/${firstAlt}`,
+      [
+        JSON.stringify({ type: "title", title: "Custom A", updatedAt: "2026-12-16T01:00:00Z" }),
+        JSON.stringify({ type: "session", id: customId, cwd, timestamp: "2026-12-16T00:00:00Z" })
+      ].join("\n")
+    );
+    const fsAdapter = createAdapter(files, dirs);
+    await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp");
+
+    // New differently-named file with the same authoritative ID appears in the newest scan window.
+    const secondAlt = "2026-12-25T00-00-00-000Z_custom-b.jsonl";
+    modernFiles.push({ name: secondAlt, isDirectory: false });
+    files.set(
+      `${modernDir}/${secondAlt}`,
+      [
+        JSON.stringify({ type: "title", title: "Custom B", updatedAt: "2026-12-25T01:00:00Z" }),
+        JSON.stringify({ type: "session", id: customId, cwd, timestamp: "2026-12-25T00:00:00Z" })
+      ].join("\n")
+    );
+
+    const meta = {};
+    const found = await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp", {
+      liveSessionId: customId,
+      maxScanFiles: 2,
+      metaOut: meta
+    });
+    assert.equal(meta.fastPathHit, false);
+    assert.equal(found.filter((s) => s.id === customId && s.idFromHeader).length, 2);
+    assert.equal(
+      selectActiveSession(found, { provider: "omp", liveSessionId: customId, complete: meta.complete }),
+      null
+    );
+
+    // In-flight invalidation of a newly appearing non-filename duplicate during its first read must also discard the pass.
+    const thirdAlt = "2026-12-26T00-00-00-000Z_custom-c.jsonl";
+    const thirdAltPath = `${modernDir}/${thirdAlt}`;
+    modernFiles.push({ name: thirdAlt, isDirectory: false });
+    files.set(
+      thirdAltPath,
+      [
+        JSON.stringify({ type: "title", title: "Custom C", updatedAt: "2026-12-26T01:00:00Z" }),
+        JSON.stringify({ type: "session", id: customId, cwd, timestamp: "2026-12-26T00:00:00Z" })
+      ].join("\n")
+    );
+    // Remove custom-b so only custom-a (warm) and custom-c (new, invalidated mid-read) exist.
+    modernFiles.splice(modernFiles.findIndex((f) => f.name === secondAlt), 1);
+    let releaseThirdRead = null;
+    const racingAdapter = {
+      async readFile(p) {
+        if (p === thirdAltPath) {
+          await new Promise((resolve) => {
+            releaseThirdRead = resolve;
+          });
+        }
+        return files.get(p) ?? null;
+      },
+      async readdir(p) {
+        return (dirs.get(p) || []).map((e) => e.name);
+      },
+      async readdirWithTypes(p) {
+        return dirs.get(p) || [];
+      }
+    };
+    // Warm custom-a only by hiding custom-c first, then re-adding custom-c for the racing pass.
+    const savedThird = modernFiles.pop();
+    await discoverSessionsForCwd(cwd, homeDir, racingAdapter, "omp");
+    modernFiles.push(savedThird);
+
+    const raceMeta = {};
+    const racePromise = discoverSessionsForCwd(cwd, homeDir, racingAdapter, "omp", {
+      liveSessionId: customId,
+      maxScanFiles: 2,
+      metaOut: raceMeta
+    });
+    for (let i = 0; i < 20 && !releaseThirdRead; i += 1) {
+      await Promise.resolve();
+    }
+    assert.ok(releaseThirdRead, "expected deferred read on thirdAltPath");
+    invalidateOmpCachePaths(racingAdapter, [thirdAltPath]);
+    releaseThirdRead();
+
+    const raceFound = await racePromise;
+    assert.equal(raceFound.length, 0);
+    assert.equal(raceMeta.complete, false);
+    assert.equal(raceMeta.fastPathHit, false);
+    assert.equal(
+      selectActiveSession(raceFound, { provider: "omp", liveSessionId: customId, complete: raceMeta.complete }),
+      null
+    );
+
+    // In-flight invalidation of a newly discovered duplicate AFTER its own read completes (while reading a later file)
+    // must also discard the pass instead of letting the earlier warm candidate be selected alone.
+    const fourthAlt = "2026-12-25T12-00-00-000Z_custom-d.jsonl";
+    const fourthAltPath = `${modernDir}/${fourthAlt}`;
+    files.set(
+      fourthAltPath,
+      [
+        JSON.stringify({ type: "title", title: "Unrelated D", updatedAt: "2026-12-25T12:01:00Z" }),
+        JSON.stringify({ type: "session", id: "unrelated-d", cwd, timestamp: "2026-12-25T12:00:00Z" })
+      ].join("\n")
+    );
+    let releaseFourthRead = null;
+    const postReadRaceAdapter = {
+      async readFile(p) {
+        if (p === fourthAltPath) {
+          await new Promise((resolve) => {
+            releaseFourthRead = resolve;
+          });
+        }
+        return files.get(p) ?? null;
+      },
+      async readdir(p) {
+        return (dirs.get(p) || []).map((e) => e.name);
+      },
+      async readdirWithTypes(p) {
+        return dirs.get(p) || [];
+      }
+    };
+    // Warm custom-a only by hiding custom-c, then add both custom-c (newer, duplicate ID) and custom-d (next, unrelated).
+    const savedC = modernFiles.pop();
+    await discoverSessionsForCwd(cwd, homeDir, postReadRaceAdapter, "omp");
+    modernFiles.push(savedC, { name: fourthAlt, isDirectory: false });
+
+    const postRaceMeta = {};
+    const postRacePromise = discoverSessionsForCwd(cwd, homeDir, postReadRaceAdapter, "omp", {
+      liveSessionId: customId,
+      maxScanFiles: 2,
+      metaOut: postRaceMeta
+    });
+    for (let i = 0; i < 20 && !releaseFourthRead; i += 1) {
+      await Promise.resolve();
+    }
+    assert.ok(releaseFourthRead, "expected deferred read on fourthAltPath");
+    // Evict newly-discovered custom-c while reading custom-d.
+    invalidateOmpCachePaths(postReadRaceAdapter, [thirdAltPath]);
+    releaseFourthRead();
+
+    const postRaceFound = await postRacePromise;
+    assert.equal(postRaceFound.length, 0);
+    assert.equal(postRaceMeta.complete, false);
+    assert.equal(postRaceMeta.fastPathHit, false);
+    assert.equal(
+      selectActiveSession(postRaceFound, { provider: "omp", liveSessionId: customId, complete: postRaceMeta.complete }),
+      null
+    );
+
+  // 7. A warmed duplicate that remains listed but becomes temporarily unreadable (readFile -> null) must preserve
+  //    knownHeaderIds and discard the pass rather than letting the other copy be selected alone.
+  {
+    const { files, dirs, modernFiles, targetId } = makeFilesAndDirs();
+    const altName = "2026-11-03T00-00-00-000Z_other-filename.jsonl";
+    const altPath = `${modernDir}/${altName}`;
+    modernFiles.push({ name: altName, isDirectory: false });
+    files.set(
+      altPath,
+      [
+        JSON.stringify({ type: "title", title: "Alt Filename Same Header ID", updatedAt: "2026-12-22T01:00:00Z" }),
+        JSON.stringify({ type: "session", id: targetId, cwd, timestamp: "2026-11-03T00:00:00Z" })
+      ].join("\n")
+    );
+    let failAltRead = false;
+    const fsAdapter = {
+      async readFile(p) {
+        if (failAltRead && p === altPath) return null;
+        return files.get(p) ?? null;
+      },
+      async readdir(p) {
+        return (dirs.get(p) || []).map((e) => e.name);
+      },
+      async readdirWithTypes(p) {
+        return dirs.get(p) || [];
+      }
+    };
+    await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp");
+
+    failAltRead = true;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const meta = {};
+      const found = await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp", {
+        liveSessionId: targetId,
+        maxScanFiles: 2,
+        metaOut: meta
+      });
+      assert.equal(found.length, 0);
+      assert.equal(meta.complete, false);
+      assert.equal(meta.fastPathHit, false);
+      assert.equal(
+        selectActiveSession(found, { provider: "omp", liveSessionId: targetId, complete: meta.complete }),
+        null
+      );
+    }
+  }
+  }
+
+  // 6. In-flight invalidation of either an already-refreshed live-ID candidate OR the currently-reading candidate
+  //    must discard the pass instead of returning a partial candidate set.
+  for (const invalidateTarget of ["first", "second"]) {
+    const { files, dirs, modernFiles, targetId } = makeFilesAndDirs();
+    const altName = "2026-11-03T00-00-00-000Z_other-filename.jsonl";
+    const altPath = `${modernDir}/${altName}`;
+    const legacyTargetPath = `${legacyDir}/2026-11-01T00-00-00-000Z_${targetId}.jsonl`;
+    modernFiles.push({ name: altName, isDirectory: false });
+    files.set(
+      altPath,
+      [
+        JSON.stringify({ type: "title", title: "Alt Filename Same Header ID", updatedAt: "2026-12-22T01:00:00Z" }),
+        JSON.stringify({ type: "session", id: targetId, cwd, timestamp: "2026-11-03T00:00:00Z" })
+      ].join("\n")
+    );
+    let interceptSecondRead = false;
+    let releaseSecondRead = null;
+    const fsAdapter = {
+      async readFile(p) {
+        if (interceptSecondRead && p === legacyTargetPath) {
+          await new Promise((resolve) => {
+            releaseSecondRead = resolve;
+          });
+        }
+        return files.get(p) ?? null;
+      },
+      async readdir(p) {
+        return (dirs.get(p) || []).map((e) => e.name);
+      },
+      async readdirWithTypes(p) {
+        return dirs.get(p) || [];
+      }
+    };
+    // Warm cache across both directories.
+    await discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp");
+
+    interceptSecondRead = true;
+    const meta = {};
+    const discoveryPromise = discoverSessionsForCwd(cwd, homeDir, fsAdapter, "omp", {
+      liveSessionId: targetId,
+      maxScanFiles: 2,
+      metaOut: meta
+    });
+    // Wait for the first read (altPath) to finish and the second read (legacyTargetPath) to pause.
+    for (let i = 0; i < 20 && !releaseSecondRead; i += 1) {
+      await Promise.resolve();
+    }
+    assert.ok(releaseSecondRead, "expected deferred read on legacyTargetPath");
+    invalidateOmpCachePaths(fsAdapter, [invalidateTarget === "first" ? altPath : legacyTargetPath]);
+    releaseSecondRead();
+
+    const found = await discoveryPromise;
+    assert.equal(found.length, 0);
+    assert.equal(meta.complete, false);
+    assert.equal(meta.fastPathHit, false);
+    assert.equal(
+      selectActiveSession(found, { provider: "omp", liveSessionId: targetId, complete: meta.complete }),
+      null
+    );
+  }
+});

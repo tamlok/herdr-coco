@@ -15,15 +15,32 @@ export function normalizePath(input) {
 
 export function isPathWithin(child, root) {
   if (!child || !root) return false;
-  return child === root || child.startsWith(`${root}/`);
+  if (child === root) return true;
+  const prefix = root.endsWith("/") ? root : `${root}/`;
+  return child.startsWith(prefix);
 }
 
-export function encodeOmpCwd(cwd) {
+export function encodeOmpCwd(cwd, homeDir = "") {
   const norm = normalizePath(cwd);
   if (!norm) return "";
+  const normHome = normalizePath(homeDir);
+  if (normHome && isPathWithin(norm, normHome)) {
+    const rel = norm === normHome ? "" : norm.slice(normHome.length).replace(/^\/+/, "");
+    return rel ? `-${rel.replace(/[:/\\]/g, "-")}` : "-";
+  }
   const stripped = norm.replace(/^\/+/, "");
   const encoded = stripped.replace(/[:/\\]/g, "-");
   return `--${encoded}--`;
+}
+
+export function encodeOmpCwdCandidates(cwd, homeDir = "") {
+  const primary = encodeOmpCwd(cwd, homeDir);
+  if (!primary) return [];
+  const legacy = encodeOmpCwd(cwd);
+  if (legacy && legacy.toLowerCase() !== primary.toLowerCase()) {
+    return [primary, legacy];
+  }
+  return [primary];
 }
 
 export function baseName(input) {

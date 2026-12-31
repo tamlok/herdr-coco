@@ -166,6 +166,8 @@ test("patchSheetSideAgentsSource and patchSheetSideMainSource wire pinned sessio
   assert.match(patchedAgents, /this\.sessionRow\(t, record, false\)/);
   assert.match(patchedAgents, /this\.sessionRow\(t, record, true\)/);
   assert.match(patchedAgents, /run\("tab\.new", args\)/);
+  assert.match(patchedAgents, /typeof this\.cx\?\.sleep === "function" \? \(ms\) => this\.cx\.sleep\(ms\) : null/);
+  assert.doesNotMatch(patchedAgents, /getSleep:.*timer\.after/);
   assert.throws(() => patchSheetSideAgentsSource("const x = 1;"), /sheet-side\/agents\.js/);
 
   const sampleMain = '.when(!narrow && agents().length === 0, el => el.child("empty"))';

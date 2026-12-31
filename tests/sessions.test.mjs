@@ -4,6 +4,7 @@ import {
   buildContextKey,
   detectActiveProvider,
   encodeOmpCwd,
+  encodeOmpCwdCandidates,
   extractSessionHints,
   isPathWithin,
   normalizePath,
@@ -28,11 +29,37 @@ test("isPathWithin is directional (descendant inside root, not parent matching c
   assert.equal(isPathWithin("q:/study/demo/src", "q:/study/demo"), true);
   assert.equal(isPathWithin("q:/study", "q:/study/demo"), false);
   assert.equal(isPathWithin("q:/study/demo-other", "q:/study/demo"), false);
+  assert.equal(isPathWithin("/study/demo", "/"), true);
+  assert.equal(isPathWithin("c:/study/demo", "c:/"), true);
+  assert.equal(isPathWithin("d:/study/demo", "c:/"), false);
 });
 
 test("encodeOmpCwd matches OMP session folder encoding", () => {
   assert.equal(encodeOmpCwd("Q:\\study\\herdr-coco"), "--q--study-herdr-coco--");
   assert.equal(encodeOmpCwd("/Users/dev/herdr-coco"), "--Users-dev-herdr-coco--");
+  // Home-relative OMP >= 19.x encoding
+  assert.equal(encodeOmpCwd("C:\\Users\\tanle\\study\\vnote-mobile", "C:\\Users\\tanle"), "-study-vnote-mobile");
+  assert.equal(encodeOmpCwd("C:\\Users\\tanle", "C:\\Users\\tanle"), "-");
+  assert.equal(encodeOmpCwd("/Users/dev/herdr-coco", "/Users/dev"), "-herdr-coco");
+  assert.equal(encodeOmpCwd("/Users/dev", "/Users/dev"), "-");
+  // Root home directory edge cases
+  assert.equal(encodeOmpCwd("/study/demo", "/"), "-study-demo");
+  assert.equal(encodeOmpCwd("C:\\study\\demo", "C:\\"), "-study-demo");
+  // Outside home directory falls back to legacy absolute encoding
+  assert.equal(encodeOmpCwd("Q:\\study\\herdr-coco", "C:\\Users\\tanle"), "--q--study-herdr-coco--");
+  assert.equal(encodeOmpCwd("C:\\Users\\tanle-other\\proj", "C:\\Users\\tanle"), "--c--users-tanle-other-proj--");
+});
+
+test("encodeOmpCwdCandidates returns home-relative and legacy candidates when inside homeDir", () => {
+  assert.deepEqual(
+    encodeOmpCwdCandidates("C:\\Users\\tanle\\study\\vnote-mobile", "C:\\Users\\tanle"),
+    ["-study-vnote-mobile", "--c--users-tanle-study-vnote-mobile--"]
+  );
+  assert.deepEqual(
+    encodeOmpCwdCandidates("Q:\\study\\herdr-coco", "C:\\Users\\tanle"),
+    ["--q--study-herdr-coco--"]
+  );
+  assert.deepEqual(encodeOmpCwdCandidates(""), []);
 });
 
 test("detectActiveProvider uses authoritative metadata and ignores shell panes with misleading titles", () => {

@@ -8,6 +8,7 @@ import {
   selectActiveSession
 } from "./sessions.js";
 import { DEFAULT_OMP_SCAN_CHAR_BUDGET, discoverSessionsForCwd } from "./loader.js";
+import { createResilientReadFile } from "./fs-fallback.js";
 import { parseOmpHeader } from "./parsers/omp.js";
 
 export const PINNED_SESSIONS_STORAGE_KEY = "coco.pinnedSessions";
@@ -328,7 +329,8 @@ export async function resolvePinnedAgentSession(
       }
       if (!discoveryMeta.complete) discoveryComplete = false;
       for (const s of found) {
-        const k = `${s.provider}:${s.id}`;
+        const normFilePath = s.filePath ? normalizePath(s.filePath) : "";
+        const k = normFilePath ? `${s.provider}:file:${normFilePath}` : `${s.provider}:${s.id}`;
         if (seenIds.has(k)) {
           const prevIdx = seenIndex.get(k);
           if (prevIdx != null && allDiscovered[prevIdx]?.idFromHeader === false && s.idFromHeader !== false) {
@@ -738,13 +740,31 @@ export function matchRecoveringAgent(
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-export function createFsAdapter(fsModule) {
+export function createFsAdapter(fsModule, options = {}) {
+  const { exec = null, appHome = null, getSleep = () => null } = options || {};
   const isNotFound = (err) => {
     const code = err?.code;
     if (code === "ENOENT" || code === "ENOTDIR") return true;
     const msg = String(err?.message || err || "").toLowerCase();
     return msg.includes("enoent") || msg.includes("not found") || msg.includes("no such file");
   };
+
+  const resilientReadFile =
+    typeof exec === "function" && typeof appHome === "function"
+      ? createResilientReadFile({
+          readFile: (filePath) => fsModule.readFile(filePath, "utf8"),
+          execReadJsonl: async (filePath) => {
+            const base = String(appHome() || "").replace(/[\\/]+$/, "");
+            const scriptPath = base ? `${base}/mods/coco/read-jsonl.mjs` : null;
+            if (!scriptPath) {
+              throw new Error("Could not resolve read-jsonl helper path");
+            }
+            return exec("node", [scriptPath, filePath], { timeout: 5000 });
+          },
+          getSleep,
+          isNotFoundError: isNotFound
+        })
+      : null;
 
   return {
     async readdirWithTypes(dirPath) {
@@ -756,7 +776,7 @@ export function createFsAdapter(fsModule) {
         }));
       } catch (err) {
         if (isNotFound(err)) return [];
-        return [];
+        throw err;
       }
     },
     async readdir(dirPath) {
@@ -764,15 +784,18 @@ export function createFsAdapter(fsModule) {
         return await fsModule.readdir(dirPath);
       } catch (err) {
         if (isNotFound(err)) return [];
-        return [];
+        throw err;
       }
     },
     async readFile(filePath) {
+      if (resilientReadFile) {
+        return resilientReadFile(filePath);
+      }
       try {
         return await fsModule.readFile(filePath, "utf8");
       } catch (err) {
         if (isNotFound(err)) return null;
-        return null;
+        throw err;
       }
     },
     async probeDir(dirPath) {
