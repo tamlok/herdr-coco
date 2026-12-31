@@ -9,10 +9,12 @@ import {
   exec,
   focused,
   home,
+  nextCommand,
   notify,
   openOverlay,
   panes,
   props,
+  run,
   setShared,
   shared,
   spaces,
@@ -199,6 +201,7 @@ export default class Coco extends View {
     this.searchResult = findThreadMatches(null, "");
     this.searchActiveIndex = -1;
     this.searchInput = null;
+    this.focusHandle = null;
     this.instanceId = `coco-${Date.now()}-${++cocoInstanceSeq}`;
     const initialRefreshReq = shared(COCO_REFRESH_REQUEST_KEY);
     this.lastRefreshSeq = typeof initialRefreshReq?.seq === "number" ? initialRefreshReq.seq : null;
@@ -212,6 +215,7 @@ export default class Coco extends View {
 
     if (checking()) return;
 
+    this.focusHandle = cx.focus_handle();
     this.searchInput = InputState.new({ placeholder: "Search thread…" });
     this.searchInput.on("change", (_ev, innerCx) => {
       if (!this.searchOpen) return;
@@ -224,6 +228,44 @@ export default class Coco extends View {
     });
     this.searchInput.on("submit", (ev, innerCx) => {
       this.stepSearch(ev?.shift ? -1 : 1, innerCx);
+    });
+    cx.spawn(async (innerCx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "focus") {
+          if (this.searchOpen) {
+            this.searchInput?.focus?.();
+          } else {
+            this.focusHandle?.focus?.();
+          }
+        } else if (cmd === "search") {
+          run("layout.show", { id: "panel" });
+          run("layout.select", { stack: "panel-body", child: "coco" });
+          const ctx = this.readLiveContext();
+          if (this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
+            const { cacheRestored } = this.syncContext(ctx);
+            this.searchInput?.set_value?.("");
+            this.openSearch(innerCx);
+            const expectedGen = ++this.loadGen;
+            this.refreshInFlight = false;
+            this.loading = Boolean(ctx.cwd && ctx.activeProvider && !this.thread);
+            this.scheduleRefresh(innerCx, {
+              forceScroll: !cacheRestored,
+              urgent: true,
+              showLoading: false,
+              forceRediscover: true,
+              source: "manual",
+              trigger: "context-change",
+              revalidateRecent: cacheRestored ? false : null
+            });
+            if (this.loadGen === expectedGen) {
+              innerCx.notify();
+            }
+          } else {
+            this.openSearch(innerCx);
+          }
+        }
+      }
     });
     activeRuntimeSleep = typeof cx?.sleep === "function" ? (ms) => cx.sleep(ms) : null;
     activeRuntimeLogger = this.logger;
@@ -256,6 +298,8 @@ export default class Coco extends View {
     this.stopWatch();
     this.searchInput?.release?.();
     this.searchInput = null;
+    this.focusHandle?.release?.();
+    this.focusHandle = null;
     this.logger?.log("close");
     await this.logger?.flush();
   }
@@ -785,6 +829,11 @@ export default class Coco extends View {
   }
 
   openSearch(cx) {
+    if (this.searchOpen) {
+      this.searchInput?.focus?.();
+      cx?.notify?.();
+      return;
+    }
     this.searchOpen = true;
     if ((this.searchInput?.value?.() ?? "") !== this.searchQuery) {
       this.searchInput?.set_value?.(this.searchQuery);
@@ -1010,6 +1059,20 @@ export default class Coco extends View {
     return v_flex()
       .id("coco-root")
       .size_full()
+      .when(Boolean(this.focusHandle), (el) => el.track_focus(this.focusHandle))
+      .on_mouse_down("left", () => {
+        if (!this.searchOpen) {
+          this.focusHandle?.focus?.();
+        }
+      })
+      .on_key_down((e, innerCx) => {
+        const ks = e?.keystroke;
+        const isSearchChord = ks === "ctrl-f" || (window()?.platform === "macos" && ks === "cmd-f");
+        if (isSearchChord) {
+          innerCx.stop_propagation();
+          this.openSearch(innerCx);
+        }
+      })
       .bg(bare ? t.background : t.surface)
       .text_color(t.foreground)
       .child(this.renderHeader(t, ctx, overlayId, bare))
@@ -1079,7 +1142,7 @@ export default class Coco extends View {
                   .when(this.searchOpen, (el) => el.bg(t.selected))
                   .text_color(this.searchOpen ? t.accent : t.muted)
                   .accessibility_label("Search thread")
-                  .tooltip("Search thread")
+                  .tooltip("Search thread (Ctrl+F)")
                   .hover((s) => s.bg(this.searchOpen ? t.selected : t.hover).text_color(t.foreground))
                   .on_click((_e, cx) => this.toggleSearch(cx))
                   .child(svg("mods/coco/search.svg").size(13))

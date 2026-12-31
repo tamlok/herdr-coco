@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_PANELS } from "../mods/coco-panel/panels.js";
 
 export const TOGGLE_PANEL_ACTION = "coco-tabs.toggle_panel";
+export const SEARCH_THREAD_ACTION = "coco.search";
 
 export function resolveHerdrHome(env = process.env, homeDir = os.homedir()) {
   return env.HERDR_APP_HOME || path.join(homeDir, ".config", "herdr-app");
@@ -59,46 +60,73 @@ export function detectHerdrPrefix(keysObj) {
   return best || "ctrl-g";
 }
 
-export function patchKeysJson(keysObj, { toggleKey = null } = {}) {
+function bindLayoutShortcut(section, globalSection, key, action, hasExplicitKey) {
+  if (Object.prototype.hasOwnProperty.call(section, key)) {
+    return {
+      added: false,
+      conflict: section[key] === action ? null : "layout:main-coco"
+    };
+  }
+  if (!hasExplicitKey && Object.prototype.hasOwnProperty.call(globalSection, key)) {
+    return {
+      added: false,
+      conflict: "global"
+    };
+  }
+  section[key] = action;
+  return { added: true, conflict: null };
+}
+
+export function patchKeysJson(keysObj, { toggleKey = null, searchKey = null } = {}) {
   if (!keysObj || typeof keysObj !== "object" || Array.isArray(keysObj)) {
     throw new Error("keys.json must be a JSON object");
   }
   const cloned = structuredClone(keysObj);
   const prefix = detectHerdrPrefix(cloned);
-  const key = typeof toggleKey === "string" && toggleKey.trim()
-    ? toggleKey.trim()
-    : `${prefix} r`;
+  const hasExplicitToggleKey = typeof toggleKey === "string" && toggleKey.trim().length > 0;
+  const resolvedToggleKey = hasExplicitToggleKey ? toggleKey.trim() : `${prefix} r`;
+  const hasExplicitSearchKey = typeof searchKey === "string" && searchKey.trim().length > 0;
+  const resolvedSearchKey = hasExplicitSearchKey ? searchKey.trim() : "ctrl-f";
+
   const rawSection = cloned["layout:main-coco"];
   if (rawSection !== undefined && (!rawSection || typeof rawSection !== "object" || Array.isArray(rawSection))) {
     throw new Error('keys.json section "layout:main-coco" must be a JSON object');
   }
-  const section = rawSection || {};
-
-  if (Object.prototype.hasOwnProperty.call(section, key)) {
-    return {
-      keys: cloned,
-      toggleKey: key,
-      added: false,
-      conflict: section[key] === TOGGLE_PANEL_ACTION ? null : "layout:main-coco"
-    };
-  }
-
-  const hasExplicitKey = typeof toggleKey === "string" && toggleKey.trim().length > 0;
+  const section = rawSection ? { ...rawSection } : {};
   const globalSection =
     cloned.global && typeof cloned.global === "object" && !Array.isArray(cloned.global)
       ? cloned.global
       : {};
-  if (!hasExplicitKey && Object.prototype.hasOwnProperty.call(globalSection, key)) {
-    return {
-      keys: cloned,
-      toggleKey: key,
-      added: false,
-      conflict: "global"
-    };
+
+  const toggleResult = bindLayoutShortcut(
+    section,
+    globalSection,
+    resolvedToggleKey,
+    TOGGLE_PANEL_ACTION,
+    hasExplicitToggleKey
+  );
+  const searchResult = bindLayoutShortcut(
+    section,
+    globalSection,
+    resolvedSearchKey,
+    SEARCH_THREAD_ACTION,
+    hasExplicitSearchKey
+  );
+
+  if (toggleResult.added || searchResult.added) {
+    cloned["layout:main-coco"] = section;
   }
 
-  cloned["layout:main-coco"] = { ...section, [key]: TOGGLE_PANEL_ACTION };
-  return { keys: cloned, toggleKey: key, added: true, conflict: null };
+  return {
+    keys: cloned,
+    toggleKey: resolvedToggleKey,
+    added: toggleResult.added || searchResult.added,
+    toggleAdded: toggleResult.added,
+    conflict: toggleResult.conflict,
+    searchKey: resolvedSearchKey,
+    searchAdded: searchResult.added,
+    searchConflict: searchResult.conflict
+  };
 }
 
 export function patchSheetTabsSource(source) {
@@ -898,7 +926,13 @@ async function readKeysFile(keysPath) {
   }
 }
 
-export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey = process.env.COCO_TOGGLE_KEY } = {}) {
+export async function deploy({
+  repoRoot,
+  herdrHome,
+  activate = true,
+  toggleKey = process.env.COCO_TOGGLE_KEY,
+  searchKey = process.env.COCO_SEARCH_KEY
+} = {}) {
   const root = repoRoot || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const targetHome = herdrHome || resolveHerdrHome();
 
@@ -927,7 +961,7 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
   const patchedLayout = patchMainLayout(
     JSON.parse(await fs.readFile(mainLayoutPath, "utf8"))
   );
-  const keysPatch = patchKeysJson(await readKeysFile(keysPath), { toggleKey });
+  const keysPatch = patchKeysJson(await readKeysFile(keysPath), { toggleKey, searchKey });
 
   await copyDir(cocoSrc, cocoDest);
   await copyDir(panelSrc, panelDest);
@@ -968,8 +1002,11 @@ export async function deploy({ repoRoot, herdrHome, activate = true, toggleKey =
     cocoLayoutPath,
     keysPath,
     toggleKey: keysPatch.toggleKey,
-    keyAdded: keysPatch.added,
-    keyConflict: keysPatch.conflict
+    keyAdded: keysPatch.toggleAdded,
+    keyConflict: keysPatch.conflict,
+    searchKey: keysPatch.searchKey,
+    searchKeyAdded: keysPatch.searchAdded,
+    searchKeyConflict: keysPatch.searchConflict
   };
 }
 
@@ -988,5 +1025,12 @@ if (isDirectRun) {
     console.log(`Skipped shortcut "${result.toggleKey}" (already bound in ${result.keyConflict})`);
   } else {
     console.log(`Shortcut "${result.toggleKey}" already configured in ${result.keysPath}`);
+  }
+  if (result.searchKeyAdded) {
+    console.log(`Added shortcut "${result.searchKey}" -> ${SEARCH_THREAD_ACTION} in ${result.keysPath}`);
+  } else if (result.searchKeyConflict) {
+    console.log(`Skipped shortcut "${result.searchKey}" (already bound in ${result.searchKeyConflict})`);
+  } else {
+    console.log(`Shortcut "${result.searchKey}" already configured in ${result.keysPath}`);
   }
 }

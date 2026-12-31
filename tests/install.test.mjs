@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import {
+  SEARCH_THREAD_ACTION,
   TOGGLE_PANEL_ACTION,
   detectHerdrPrefix,
   patchKeysJson,
@@ -37,43 +38,72 @@ test("detectHerdrPrefix detects Herdr prefix from terminal passthrough, sidebar/
   assert.equal(detectHerdrPrefix({ global: {} }), "ctrl-g");
 });
 
-test("patchKeysJson binds prefix+r in layout:main-coco and respects global/layout conflicts", () => {
+test("patchKeysJson binds prefix+r and ctrl-f in layout:main-coco and respects global/layout conflicts", () => {
   const fresh = patchKeysJson({ global: { "ctrl-g b": "layout.toggle:sidebar" } });
   assert.equal(fresh.added, true);
+  assert.equal(fresh.toggleAdded, true);
+  assert.equal(fresh.searchAdded, true);
   assert.equal(fresh.toggleKey, "ctrl-g r");
+  assert.equal(fresh.searchKey, "ctrl-f");
   assert.equal(fresh.keys["layout:main-coco"]["ctrl-g r"], TOGGLE_PANEL_ACTION);
+  assert.equal(fresh.keys["layout:main-coco"]["ctrl-f"], SEARCH_THREAD_ACTION);
 
-  // Idempotent when already bound to toggle_panel
+  // Idempotent when both are already bound
   const again = patchKeysJson(fresh.keys);
   assert.equal(again.added, false);
+  assert.equal(again.toggleAdded, false);
+  assert.equal(again.searchAdded, false);
   assert.equal(again.conflict, null);
+  assert.equal(again.searchConflict, null);
 
-  // Does not overwrite an existing global binding by default
+  // Mixed outcome: toggle already configured, search newly added
+  const mixed = patchKeysJson({
+    global: { "ctrl-g b": "layout.toggle:sidebar" },
+    "layout:main-coco": { "ctrl-g r": TOGGLE_PANEL_ACTION }
+  });
+  assert.equal(mixed.added, true);
+  assert.equal(mixed.toggleAdded, false);
+  assert.equal(mixed.conflict, null);
+  assert.equal(mixed.searchAdded, true);
+  assert.equal(mixed.searchConflict, null);
+  assert.equal(mixed.keys["layout:main-coco"]["ctrl-f"], SEARCH_THREAD_ACTION);
+
+  // Does not overwrite existing global bindings by default
   const globalConflict = patchKeysJson({
-    global: { "ctrl-g b": "layout.toggle:sidebar", "ctrl-g r": "tab.rename" }
+    global: { "ctrl-g b": "layout.toggle:sidebar", "ctrl-g r": "tab.rename", "ctrl-f": "terminal.search" }
   });
   assert.equal(globalConflict.added, false);
+  assert.equal(globalConflict.toggleAdded, false);
+  assert.equal(globalConflict.searchAdded, false);
   assert.equal(globalConflict.conflict, "global");
+  assert.equal(globalConflict.searchConflict, "global");
   assert.equal(globalConflict.keys["layout:main-coco"], undefined);
 
-  // Preserves an existing layout:main-coco binding to a different action
+  // Preserves existing layout:main-coco bindings to different actions
   const layoutConflict = patchKeysJson({
     global: { "ctrl-g b": "layout.toggle:sidebar" },
-    "layout:main-coco": { "ctrl-g r": "pane.rename" }
+    "layout:main-coco": { "ctrl-g r": "pane.rename", "ctrl-f": "other.search" }
   });
   assert.equal(layoutConflict.added, false);
   assert.equal(layoutConflict.conflict, "layout:main-coco");
+  assert.equal(layoutConflict.searchConflict, "layout:main-coco");
   assert.equal(layoutConflict.keys["layout:main-coco"]["ctrl-g r"], "pane.rename");
+  assert.equal(layoutConflict.keys["layout:main-coco"]["ctrl-f"], "other.search");
 
-  // Explicit override key binds under layout:main-coco even if occupied in global
+  // Explicit override keys bind under layout:main-coco even if occupied in global
   const custom = patchKeysJson(
-    { global: { "ctrl-g b": "layout.toggle:sidebar", "ctrl-shift-r": "tab.rename" } },
-    { toggleKey: "ctrl-shift-r" }
+    { global: { "ctrl-g b": "layout.toggle:sidebar", "ctrl-shift-r": "tab.rename", "alt-f": "other.find" } },
+    { toggleKey: "ctrl-shift-r", searchKey: "alt-f" }
   );
   assert.equal(custom.added, true);
+  assert.equal(custom.toggleAdded, true);
+  assert.equal(custom.searchAdded, true);
   assert.equal(custom.toggleKey, "ctrl-shift-r");
+  assert.equal(custom.searchKey, "alt-f");
   assert.equal(custom.keys["layout:main-coco"]["ctrl-shift-r"], TOGGLE_PANEL_ACTION);
+  assert.equal(custom.keys["layout:main-coco"]["alt-f"], SEARCH_THREAD_ACTION);
   assert.equal(custom.keys.global["ctrl-shift-r"], "tab.rename");
+  assert.equal(custom.keys.global["alt-f"], "other.find");
 
   // Rejects malformed non-object layout:main-coco section instead of overwriting it
   assert.throws(

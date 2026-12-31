@@ -1,5 +1,6 @@
 {
   "place": "none",
   "size": 360,
-  "title": "Coco"
+  "title": "Coco",
+  "focusable": true
 }
