@@ -21,6 +21,85 @@ export function parseJsonlLines(rawText) {
   return entries;
 }
 
+function compactOmpEntryContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const out = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "text" && typeof block.text === "string") {
+      out.push({ type: "text", text: block.text });
+    } else if (block.type === "toolCall" && typeof block.name === "string" && block.name) {
+      out.push({ type: "toolCall", name: block.name });
+    }
+  }
+  return out;
+}
+
+function projectOmpEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const type = entry.type;
+  const out = {};
+  if (typeof type === "string") out.type = type;
+  if (entry.id !== undefined) out.id = entry.id;
+  if (typeof entry.parentId === "string") out.parentId = entry.parentId;
+  if (entry.timestamp !== undefined) out.timestamp = entry.timestamp;
+
+  if (type === "session") {
+    if (entry.cwd !== undefined) out.cwd = entry.cwd;
+    return out;
+  }
+  if (type === "title" || type === "title_change") {
+    if (typeof entry.title === "string") out.title = entry.title;
+    if (entry.updatedAt !== undefined) out.updatedAt = entry.updatedAt;
+    return out;
+  }
+  if (type === "model_change") {
+    if (typeof entry.model === "string") out.model = entry.model;
+    return out;
+  }
+  if (type === "message") {
+    const role = entry.message?.role;
+    if (role === "user" || role === "assistant") {
+      const msg = { role };
+      if (entry.message.model !== undefined) msg.model = entry.message.model;
+      const content = compactOmpEntryContent(entry.message.content);
+      if (content !== undefined) msg.content = content;
+      out.message = msg;
+    } else if (typeof role === "string") {
+      out.message = { role };
+    }
+    return out;
+  }
+  if (typeof entry.id === "string" || entry.timestamp !== undefined) {
+    return out;
+  }
+  return null;
+}
+
+export function parseOmpEntries(rawText) {
+  if (typeof rawText !== "string" || !rawText) return [];
+  const entries = [];
+  const len = rawText.length;
+  let lineStart = 0;
+  while (lineStart < len) {
+    const nl = rawText.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? len : nl;
+    const trimmed = rawText.slice(lineStart, lineEnd).trim();
+    if (trimmed) {
+      try {
+        const projected = projectOmpEntry(JSON.parse(trimmed));
+        if (projected) entries.push(projected);
+      } catch {
+        // Ignore partial/malformed trailing lines while the session is actively writing.
+      }
+    }
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+  return entries;
+}
+
 function extractTextFromContent(content) {
   if (typeof content === "string") return stripWrapperTags(content);
   if (!Array.isArray(content)) return "";
@@ -227,7 +306,7 @@ export function parseOmpHeader(rawText, fallbackId = "") {
           if (entry.timestamp) {
             const ts = String(entry.timestamp);
             if (!ts) {
-              return parseOmpHeaderFromEntries(parseJsonlLines(rawText), fallbackId);
+              return parseOmpHeaderFromEntries(parseOmpEntries(rawText), fallbackId);
             }
             if (!headerUpdatedAt) headerUpdatedAt = ts;
           }
@@ -239,7 +318,7 @@ export function parseOmpHeader(rawText, fallbackId = "") {
           if (rawTs) {
             const ts = String(rawTs);
             if (!ts) {
-              return parseOmpHeaderFromEntries(parseJsonlLines(rawText), fallbackId);
+              return parseOmpHeaderFromEntries(parseOmpEntries(rawText), fallbackId);
             }
             headerUpdatedAt = ts;
             lastHeaderLineEnd = lineEnd;
@@ -270,7 +349,7 @@ export function parseOmpHeader(rawText, fallbackId = "") {
         if (entry.timestamp) {
           const ts = String(entry.timestamp);
           if (!ts) {
-            return parseOmpHeaderFromEntries(parseJsonlLines(rawText), fallbackId);
+            return parseOmpHeaderFromEntries(parseOmpEntries(rawText), fallbackId);
           }
           updatedAt = ts;
           break;
@@ -372,5 +451,5 @@ export function parseOmpSessionFromEntries(entries, fallbackMeta = {}) {
 }
 
 export function parseOmpSession(rawText, fallbackMeta = {}) {
-  return parseOmpSessionFromEntries(parseJsonlLines(rawText), fallbackMeta);
+  return parseOmpSessionFromEntries(parseOmpEntries(rawText), fallbackMeta);
 }

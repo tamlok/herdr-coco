@@ -7,7 +7,7 @@ import {
   selectActiveSession
 } from "./sessions.js";
 import {
-  parseJsonlLines,
+  parseOmpEntries,
   parseOmpHeader,
   parseOmpHeaderFromEntries,
   parseOmpSession,
@@ -698,7 +698,7 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
           };
         }
         if (rawText != null) {
-          const entries = parseJsonlLines(rawText);
+          const entries = parseOmpEntries(rawText);
           const fallbackId = parseOmpFilenameId(baseName(activeSession.filePath));
           const freshHeader = parseOmpHeaderFromEntries(entries, "");
           const freshIdFromHeader = Boolean(freshHeader.id);
@@ -837,6 +837,7 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     chosen?.provider === "omp" && readTexts
       ? readTexts.get(normalizePath(chosen.filePath)) ?? null
       : null;
+  readTexts?.clear();
   const thread = chosen
     ? await loadSessionThread(chosen, fsAdapter, { isCancelled, prefetchedText })
     : null;

@@ -2,9 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseJsonlLines,
+  parseOmpEntries,
   parseOmpHeader,
   parseOmpHeaderFromEntries,
-  parseOmpSession
+  parseOmpSession,
+  parseOmpSessionFromEntries
 } from "../mods/coco/parsers/omp.js";
 import { parseCopilotEvents, parseWorkspaceYaml } from "../mods/coco/parsers/copilot.js";
 import {
@@ -1117,4 +1119,69 @@ test("cached non-filename OMP match is revalidated when liveSessionId is request
     { source: "timer", forceRediscover: false, now: 5000 }
   );
   assert.equal(res.activeSession, null);
+});
+
+test("parseOmpEntries preserves full parity with parseJsonlLines including title parentId bridges, updatedAt, model_change, string content, and malformed tails", () => {
+  const raw = [
+    JSON.stringify({ type: "session", id: "omp-parity-1", cwd: "Q:\\study\\vnote", timestamp: "2027-01-01T01:00:00.000Z" }),
+    JSON.stringify({ type: "model_change", id: "m0", parentId: null, model: "gemini-4", timestamp: "2027-01-01T01:00:01.000Z" }),
+    JSON.stringify({
+      type: "message",
+      id: "m1",
+      parentId: "m0",
+      timestamp: "2027-01-01T01:00:02.000Z",
+      message: { role: "user", content: "string user turn" }
+    }),
+    JSON.stringify({
+      type: "title_change",
+      id: "t1",
+      parentId: "m1",
+      title: "Bridged Title",
+      updatedAt: "2027-01-01T01:00:03.000Z"
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "m2",
+      parentId: "t1",
+      timestamp: "2027-01-01T01:00:04.000Z",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "t".repeat(4000) },
+          { type: "text", text: "Calling tool" },
+          { type: "toolCall", name: "read", arguments: { role: "toolResult", blob: "x".repeat(4000) } }
+        ]
+      }
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "m3",
+      parentId: "m2",
+      timestamp: "2027-01-01T01:00:05.000Z",
+      message: { role: "toolResult", content: [{ type: "text", text: "z".repeat(20000) }] }
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "m4",
+      parentId: "m3",
+      timestamp: "2027-01-01T01:00:06.000Z",
+      message: { role: "assistant", model: 123, content: [{ type: "text", text: "Done." }] }
+    }),
+    JSON.stringify({ type: "title_change", title: "Final UpdatedAt Title", updatedAt: "2027-01-01T01:09:00.000Z" }),
+    '{"type":"message","id":"partial","message":{"role":"toolResult"}}}'
+  ].join("\n");
+
+  const expectedHeader = parseOmpHeaderFromEntries(parseJsonlLines(raw), "");
+  const actualHeader = parseOmpHeaderFromEntries(parseOmpEntries(raw), "");
+  assert.deepEqual(actualHeader, expectedHeader);
+  assert.equal(actualHeader.title, "Final UpdatedAt Title");
+  assert.equal(actualHeader.updatedAt, "2027-01-01T01:09:00.000Z");
+
+  const expectedSession = parseOmpSessionFromEntries(parseJsonlLines(raw), { id: "omp-parity-1", filePath: "/tmp/s.jsonl" });
+  const actualSession = parseOmpSessionFromEntries(parseOmpEntries(raw), { id: "omp-parity-1", filePath: "/tmp/s.jsonl" });
+  assert.deepEqual(actualSession, expectedSession);
+  assert.equal(actualSession.messages.length, 2);
+  assert.equal(actualSession.messages[0].text, "string user turn");
+  assert.equal(actualSession.messages[1].model, 123);
+  assert.deepEqual(actualSession.messages[1].tools, ["read"]);
 });
