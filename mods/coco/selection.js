@@ -105,3 +105,10 @@ export function formatBubbleMarkdown(msg, toolChips = []) {
   }
   return "";
 }
+
+export function buildHeaderMenuItems({ loading = false } = {}) {
+  return [
+    { id: "refresh", label: loading ? "Refresh…" : "Refresh", action: "refresh" },
+    { id: "copy-log", label: "Copy log", action: "copy-log" }
+  ];
+}

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildHeaderMenuItems,
   buildMessageViewId,
   buildThreadContextMenuItems,
   extractMarkdownSelection,
@@ -150,4 +151,15 @@ test("getContextMenuDimensions scales height with item count", () => {
   assert.deepEqual(getContextMenuDimensions(0), { width: 196, height: 0 });
   assert.deepEqual(getContextMenuDimensions(1), { width: 196, height: 42 });
   assert.deepEqual(getContextMenuDimensions(2), { width: 196, height: 70 });
+});
+
+test("buildHeaderMenuItems includes Refresh and Copy log actions", () => {
+  assert.deepEqual(buildHeaderMenuItems({ loading: false }), [
+    { id: "refresh", label: "Refresh", action: "refresh" },
+    { id: "copy-log", label: "Copy log", action: "copy-log" }
+  ]);
+  assert.deepEqual(buildHeaderMenuItems({ loading: true }), [
+    { id: "refresh", label: "Refresh…", action: "refresh" },
+    { id: "copy-log", label: "Copy log", action: "copy-log" }
+  ]);
 });

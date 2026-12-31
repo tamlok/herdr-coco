@@ -9,9 +9,12 @@ import {
   exec,
   focused,
   home,
+  notify,
   openOverlay,
   panes,
   props,
+  setShared,
+  shared,
   spaces,
   terminals,
   theme,
@@ -37,8 +40,9 @@ import {
   refreshActiveSession,
   resolveQueuedRefresh
 } from "./loader.js";
-import { classifyLogError, createCocoLogger } from "./logger.js";
+import { classifyLogError, createCocoLogger, resolveCocoLogPath } from "./logger.js";
 import {
+  buildHeaderMenuItems,
   buildMessageViewId,
   buildThreadContextMenuItems,
   formatBubbleMarkdown,
@@ -55,6 +59,8 @@ function isNotFoundError(err) {
   const msg = String(err?.message || err || "").toLowerCase();
   return msg.includes("enoent") || msg.includes("not found") || msg.includes("no such file");
 }
+const COCO_REFRESH_REQUEST_KEY = "coco.refresh_request";
+let cocoInstanceSeq = 0;
 let activeRuntimeSleep = null;
 let activeRuntimeLogger = null;
 
@@ -181,6 +187,9 @@ export default class Coco extends View {
     this.activeSelection = null;
     this.copiedBubbleKey = null;
     this.copiedBubbleGen = 0;
+    this.instanceId = `coco-${Date.now()}-${++cocoInstanceSeq}`;
+    const initialRefreshReq = shared(COCO_REFRESH_REQUEST_KEY);
+    this.lastRefreshSeq = typeof initialRefreshReq?.seq === "number" ? initialRefreshReq.seq : null;
     this.needsContinuation = false;
     this.contextCache = createContextCache({ maxEntries: 12 });
     this.logger = createCocoLogger({
@@ -693,10 +702,8 @@ export default class Coco extends View {
     });
   }
 
-  openThreadContextMenu(e, cx) {
-    const items = buildThreadContextMenuItems(this.activeSelection);
-    if (items.length === 0) return;
-    cx?.stop_propagation?.();
+  openPopupMenu(items, e, extraProps = {}) {
+    if (!Array.isArray(items) || items.length === 0) return;
     const viewProps = props() ?? {};
     const at = viewProps.overlay && e?.position ? e.position : "pointer";
     const { width, height } = getContextMenuDimensions(items.length);
@@ -706,13 +713,28 @@ export default class Coco extends View {
       at,
       width,
       height,
-      props: { view: "context-menu", items }
+      props: { view: "context-menu", items, ...extraProps }
+    });
+  }
+
+  openThreadContextMenu(e, cx) {
+    const items = buildThreadContextMenuItems(this.activeSelection);
+    if (items.length === 0) return;
+    cx?.stop_propagation?.();
+    this.openPopupMenu(items, e);
+  }
+
+  openHeaderMenu(e, cx) {
+    cx?.stop_propagation?.();
+    this.openPopupMenu(buildHeaderMenuItems({ loading: this.loading }), e, {
+      ownerId: this.instanceId
     });
   }
 
   renderContextMenu(t, viewProps) {
     const items = Array.isArray(viewProps.items) ? viewProps.items : [];
     const overlayId = typeof viewProps.overlay === "string" ? viewProps.overlay : null;
+    const ownerId = typeof viewProps.ownerId === "string" ? viewProps.ownerId : null;
     return v_flex()
       .id("coco-context-menu")
       .size_full()
@@ -734,6 +756,45 @@ export default class Coco extends View {
             .text_color(t.foreground)
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => {
+              if (item.action === "copy-log") {
+                cx.spawn(async (asyncCx) => {
+                  try {
+                    const logPath = resolveCocoLogPath(appHome());
+                    let text = "";
+                    let readFailedCode = null;
+                    if (logPath) {
+                      try {
+                        text = await fs.readFile(logPath, "utf8");
+                      } catch (err) {
+                        if (!isNotFoundError(err)) {
+                          readFailedCode = classifyLogError(err);
+                        }
+                      }
+                    }
+                    if (readFailedCode) {
+                      notify({
+                        title: "Failed to read Coco log",
+                        body: readFailedCode,
+                        level: "error",
+                        timeout: 3000
+                      });
+                    } else if (text) {
+                      asyncCx?.write_to_clipboard?.(text);
+                      notify({ title: "Coco log copied", level: "success", timeout: 2500 });
+                    } else {
+                      notify({ title: "Coco log is empty", level: "info", timeout: 2500 });
+                    }
+                  } finally {
+                    if (overlayId) closeOverlay(overlayId);
+                  }
+                });
+                return;
+              }
+              if (item.action === "refresh") {
+                setShared(COCO_REFRESH_REQUEST_KEY, { ownerId, seq: Date.now() });
+                if (overlayId) closeOverlay(overlayId);
+                return;
+              }
               if (typeof item.text === "string") {
                 cx?.write_to_clipboard?.(item.text);
               }
@@ -754,6 +815,27 @@ export default class Coco extends View {
     const overlayId = typeof viewProps.overlay === "string" ? viewProps.overlay : null;
     const ctx = this.readLiveContext();
 
+    const refreshReq = shared(COCO_REFRESH_REQUEST_KEY);
+    const refreshSeq = typeof refreshReq?.seq === "number" ? refreshReq.seq : null;
+    if (
+      !checking() &&
+      refreshSeq !== null &&
+      refreshSeq !== this.lastRefreshSeq &&
+      refreshReq?.ownerId === this.instanceId
+    ) {
+      this.lastRefreshSeq = refreshSeq;
+      cx.timer.after(0, (innerCx) => {
+        this.scheduleRefresh(innerCx, {
+          forceScroll: false,
+          urgent: true,
+          showLoading: true,
+          forceRediscover: true,
+          source: "manual",
+          trigger: "button",
+          revalidateRecent: true
+        });
+      });
+    }
     if (!checking() && this.lastContextKey !== null && ctx.key !== this.lastContextKey) {
       const { cacheRestored } = this.syncContext(ctx);
       const expectedGen = ++this.loadGen;
@@ -859,15 +941,16 @@ export default class Coco extends View {
               .gap(4)
               .child(
                 div()
-                  .id("coco-refresh")
+                  .id("coco-menu")
                   .px(6)
                   .py(3)
                   .rounded(4)
-                  .text_size(11)
+                  .text_size(13)
                   .text_color(t.muted)
+                  .tooltip("Actions")
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.scheduleRefresh(cx, { forceScroll: false, urgent: true, showLoading: true, forceRediscover: true, source: "manual", trigger: "button" }))
-                  .child(this.loading ? "…" : "Refresh")
+                  .on_click((e, cx) => this.openHeaderMenu(e, cx))
+                  .child("⋯")
               )
               .when(Boolean(overlayId), (el) =>
                 el.child(
