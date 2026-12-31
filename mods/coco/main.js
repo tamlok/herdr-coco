@@ -6,6 +6,7 @@ import {
   appHome,
   checking,
   closeOverlay,
+  exec,
   focused,
   home,
   openOverlay,
@@ -47,22 +48,40 @@ import {
   updateSelectionState
 } from "./selection.js";
 import { createContextCache } from "./cache.js";
-
+import { createResilientReadFile } from "./fs-fallback.js";
 function isNotFoundError(err) {
   const code = err?.code;
   if (code === "ENOENT" || code === "ENOTDIR") return true;
   const msg = String(err?.message || err || "").toLowerCase();
   return msg.includes("enoent") || msg.includes("not found") || msg.includes("no such file");
 }
+let activeRuntimeSleep = null;
+let activeRuntimeLogger = null;
+
+function resolveReadJsonlScriptPath() {
+  const base = String(appHome() || "").replace(/[\\/]+$/, "");
+  return base ? `${base}/mods/coco/read-jsonl.mjs` : null;
+}
+
+const resilientReadFile = createResilientReadFile({
+  readFile: (filePath) => fs.readFile(filePath, "utf8"),
+  execReadJsonl: async (filePath) => {
+    const scriptPath = resolveReadJsonlScriptPath();
+    if (!scriptPath) {
+      throw new Error("Could not resolve read-jsonl helper path");
+    }
+    return exec("node", [scriptPath, filePath], { timeout: 5000 });
+  },
+  getSleep: () => activeRuntimeSleep,
+  isNotFoundError,
+  onFallback: (info) => {
+    activeRuntimeLogger?.log("read.fallback", info);
+  }
+});
 
 const herdrFsAdapter = {
   async readFile(filePath) {
-    try {
-      return await fs.readFile(filePath, "utf8");
-    } catch (err) {
-      if (isNotFoundError(err)) return null;
-      throw err;
-    }
+    return resilientReadFile(filePath);
   },
   async readdir(dirPath) {
     try {
@@ -172,6 +191,8 @@ export default class Coco extends View {
 
     if (checking()) return;
 
+    activeRuntimeSleep = typeof cx?.sleep === "function" ? (ms) => cx.sleep(ms) : null;
+    activeRuntimeLogger = this.logger;
     this.logger.log("init", {
       visible: window()?.visible !== false
     });
@@ -489,6 +510,8 @@ export default class Coco extends View {
           ...contextLogFields(ctx)
         });
       }
+      activeRuntimeSleep = typeof cx?.sleep === "function" ? (ms) => cx.sleep(ms) : activeRuntimeSleep;
+      activeRuntimeLogger = this.logger;
       const result = await refreshActiveSession(
         ctx,
         {
