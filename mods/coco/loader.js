@@ -33,6 +33,7 @@ function parseOmpFilenameId(filename) {
 }
 
 export const DEFAULT_OMP_SCAN_CHAR_BUDGET = 4 * 1024 * 1024;
+export const DEFAULT_OMP_MAX_SCAN_FILES = 25;
 const RECENT_OMP_REVALIDATE_COUNT = 3;
 const ompHeaderCacheByAdapter = new WeakMap();
 let ompCacheInvalidationSeq = 0;
@@ -110,6 +111,7 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
     invalidatePaths = null,
     revalidateRecent = false,
     maxScanChars = null,
+    maxScanFiles = null,
     skipUncachedOlderThanKnown = false,
     metaOut = null,
     readTextsOut = null
@@ -160,6 +162,7 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
 
   const sessions = [];
   let allComplete = true;
+  let truncated = false;
   let charsRead = 0;
   let totalFilesRead = 0;
   let totalCharsRead = 0;
@@ -296,9 +299,14 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
       }
       if (res.entry) refreshedThisPass.add(file);
     }
-    // Progressive newest-first scan for uncached files.
+    // Progressive newest-first scan for uncached files within the bounded window.
+    const scanLimit =
+      Number.isInteger(maxScanFiles) && maxScanFiles > 0
+        ? Math.min(jsonlFiles.length, maxScanFiles)
+        : jsonlFiles.length;
     let seenCached = false;
-    for (const file of jsonlFiles) {
+    for (let idx = 0; idx < scanLimit; idx += 1) {
+      const file = jsonlFiles[idx];
       if (dirCache?.has(file)) {
         seenCached = true;
         continue;
@@ -321,10 +329,13 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
       }
       if (res.entry) refreshedThisPass.add(file);
     }
-
-    for (const file of jsonlFiles) {
+    for (let idx = 0; idx < jsonlFiles.length; idx += 1) {
+      const file = jsonlFiles[idx];
       const entry = dirCache?.get(file);
-      if (!entry) continue;
+      if (!entry) {
+        if (idx >= scanLimit) truncated = true;
+        continue;
+      }
       if (!refreshedThisPass.has(file)) {
         cacheHits += 1;
       }
@@ -335,6 +346,7 @@ async function discoverOmpSessions(normCwd, encodedTarget, homeDir, fsAdapter, o
 
   if (metaOut) {
     metaOut.complete = allComplete;
+    metaOut.truncated = truncated;
     metaOut.cancelled = false;
     metaOut.filesRead = totalFilesRead;
     metaOut.charsRead = totalCharsRead;
@@ -588,6 +600,7 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     invalidatePaths = null,
     isContinuation = false,
     maxScanChars = DEFAULT_OMP_SCAN_CHAR_BUDGET,
+    maxScanFiles = DEFAULT_OMP_MAX_SCAN_FILES,
     revalidateRecent = null
   } = options;
   const activeSession = current?.activeSession || null;
@@ -767,6 +780,7 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
   }
   const discoveryMeta = {
     complete: true,
+    truncated: false,
     cancelled: false,
     filesRead: 0,
     charsRead: 0,
@@ -794,6 +808,7 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
       invalidatePaths,
       revalidateRecent: shouldRevalidateRecent,
       maxScanChars,
+      maxScanFiles,
       skipUncachedOlderThanKnown: Boolean(
         activeSession?.filePath && source === "timer" && !forceRediscover && !isContinuation
       ),
@@ -816,7 +831,7 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
     liveSessionId: ctx.liveSessionId,
     launchSessionHint: ctx.launchSessionHint,
     paneTitle: ctx.paneTitle,
-    complete: discoveryMeta.complete
+    complete: Boolean(discoveryMeta.complete && !discoveryMeta.truncated)
   });
   const prefetchedText =
     chosen?.provider === "omp" && readTexts
@@ -849,7 +864,8 @@ export async function refreshActiveSession(ctx, current, homeDir, fsAdapter, opt
       charsRead: discoveryMeta.charsRead || 0,
       cacheHits: discoveryMeta.cacheHits || 0,
       fastPathHit: Boolean(discoveryMeta.fastPathHit),
-      reusedReadText: prefetchedText != null
+      reusedReadText: prefetchedText != null,
+      truncated: Boolean(discoveryMeta.truncated)
     }
   };
 }

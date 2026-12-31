@@ -479,6 +479,16 @@ export default class Coco extends View {
           : cacheRestored
             ? false
             : null;
+      if (trigger !== "timer" || effectiveContinuation) {
+        this.logger?.log("refresh.start", {
+          gen,
+          source,
+          effectiveSource,
+          trigger,
+          isContinuation: effectiveContinuation,
+          ...contextLogFields(ctx)
+        });
+      }
       const result = await refreshActiveSession(
         ctx,
         {
@@ -586,6 +596,7 @@ export default class Coco extends View {
         cacheHits: result.debug?.cacheHits,
         fastPathHit: result.debug?.fastPathHit,
         reusedReadText: result.debug?.reusedReadText,
+        truncated: result.debug?.truncated,
         chosenId: nextActiveSession?.id || null,
         chosenFile: nextActiveSession?.filePath ? baseName(nextActiveSession.filePath) : null,
         msgCount: nextThread?.messages?.length || 0

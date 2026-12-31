@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createContextCache } from "../mods/coco/cache.js";
-import { refreshActiveSession } from "../mods/coco/loader.js";
+import { invalidateOmpCachePaths, refreshActiveSession } from "../mods/coco/loader.js";
 import { encodeOmpCwd } from "../mods/coco/sessions.js";
 
 function createCountingFs(initialFiles = {}) {
@@ -241,4 +241,116 @@ test("continuation scan still advances past cached boundary when restored active
   assert.equal(p2.complete, true);
   assert.equal(p2.activeSession?.id, "old222");
   assert.equal(p2.thread?.messages?.[0]?.text, "older body");
+});
+
+test("maxScanFiles caps progressive scan across continuations, blocks unsafe partial matches when truncated, and preserves liveSessionId fast-path", async () => {
+  const cwd = "Q:\\study\\demo";
+  const homeDir = "C:/Users/dev";
+  const dir = `${homeDir}/.omp/agent/sessions/${encodeOmpCwd(cwd)}`;
+
+  const f1 = `${dir}/2027-01-01T10-00-00-000Z_id111111.jsonl`;
+  const f2 = `${dir}/2027-01-01T09-00-00-000Z_id222222.jsonl`;
+  const f3 = `${dir}/2027-01-01T08-00-00-000Z_id333333.jsonl`;
+  const f4 = `${dir}/2027-01-01T07-00-00-000Z_id444444.jsonl`;
+
+  const fsAdapter = createCountingFs({
+    [f1]: makeOmpJsonl({ id: "id111111", cwd, title: "Fix updater", timestamp: "2027-01-01T10:00:00.000Z", text: "x".repeat(300) }),
+    [f2]: makeOmpJsonl({ id: "id222222", cwd, title: "Unrelated two", timestamp: "2027-01-01T09:00:00.000Z", text: "body 2" }),
+    [f3]: makeOmpJsonl({ id: "id333333", cwd, title: "Fix updater script output", timestamp: "2027-01-01T08:00:00.000Z", text: "body 3" }),
+    [f4]: makeOmpJsonl({ id: "id444444", cwd, title: "Ancient resumed", timestamp: "2027-01-01T07:00:00.000Z", text: "ancient body" })
+  });
+
+  // Pass 1: budget stops after reading f1 within maxScanFiles=2 -> incomplete.
+  const p1 = await refreshActiveSession(
+    { cwd, activeProvider: "omp", liveSessionId: null, paneTitle: "Fix updater script output", launchSessionHint: null },
+    { activeSession: null, thread: null, hasError: false },
+    homeDir,
+    fsAdapter,
+    { forceRediscover: true, source: "manual", maxScanChars: 100, maxScanFiles: 2, now: 1000 }
+  );
+  assert.equal(p1.complete, false);
+  assert.equal(p1.activeSession, null);
+  assert.equal(fsAdapter.readCounts.get(f1), 1);
+  assert.equal(fsAdapter.readCounts.get(f2) || 0, 0);
+
+  // Pass 2: continuation reads f2, reaches maxScanFiles=2 -> complete:true (stops scanning),
+  // truncated:true, f3 & f4 are NEVER read, and partial title "Fix updater" in f1 must NOT falsely win.
+  const p2 = await refreshActiveSession(
+    { cwd, activeProvider: "omp", liveSessionId: null, paneTitle: "Fix updater script output", launchSessionHint: null },
+    { activeSession: null, thread: null, hasError: false },
+    homeDir,
+    fsAdapter,
+    { forceRediscover: false, source: "timer", isContinuation: true, maxScanChars: 10000, maxScanFiles: 2, now: 1200 }
+  );
+  assert.equal(p2.complete, true);
+  assert.equal(p2.debug.truncated, true);
+  assert.equal(p2.activeSession, null);
+  assert.equal(fsAdapter.readCounts.get(f2), 1);
+  assert.equal(fsAdapter.readCounts.get(f3) || 0, 0);
+  assert.equal(fsAdapter.readCounts.get(f4) || 0, 0);
+
+  // liveSessionId filename fast-path STILL finds f4 beyond maxScanFiles in 1 read.
+  const pLive = await refreshActiveSession(
+    { cwd, activeProvider: "omp", liveSessionId: "id444444", paneTitle: "", launchSessionHint: null },
+    { activeSession: null, thread: null, hasError: false },
+    homeDir,
+    fsAdapter,
+    { forceRediscover: true, source: "manual", maxScanFiles: 2, now: 2000 }
+  );
+  assert.equal(pLive.activeSession?.id, "id444444");
+  assert.equal(pLive.thread?.messages?.[0]?.text, "ancient body");
+  assert.equal(fsAdapter.readCounts.get(f4), 1);
+  assert.equal(fsAdapter.readCounts.get(f3) || 0, 0);
+});
+
+test("truncated is computed after reads so concurrent invalidation of an out-of-window cached file blocks partial match", async () => {
+  const cwd = "Q:\\study\\demo";
+  const homeDir = "C:/Users/dev";
+  const dir = `${homeDir}/.omp/agent/sessions/${encodeOmpCwd(cwd)}`;
+
+  const f1 = `${dir}/2027-01-01T10-00-00-000Z_id111111.jsonl`;
+  const f2 = `${dir}/2027-01-01T09-00-00-000Z_id222222.jsonl`;
+  const f3 = `${dir}/2027-01-01T08-00-00-000Z_id333333.jsonl`;
+
+  const base = createCountingFs({
+    [f1]: makeOmpJsonl({ id: "id111111", cwd, title: "Fix updater", timestamp: "2027-01-01T10:00:00.000Z" }),
+    [f2]: makeOmpJsonl({ id: "id222222", cwd, title: "Other", timestamp: "2027-01-01T09:00:00.000Z" }),
+    [f3]: makeOmpJsonl({ id: "id333333", cwd, title: "Fix updater script output", timestamp: "2027-01-01T08:00:00.000Z" })
+  });
+  let invalidateDuringF1 = false;
+  const fsAdapter = {
+    ...base,
+    async readFile(filePath) {
+      const res = await base.readFile(filePath);
+      if (invalidateDuringF1 && filePath.replace(/\\/g, "/") === f1) {
+        invalidateDuringF1 = false;
+        invalidateOmpCachePaths(fsAdapter, [f3]);
+      }
+      return res;
+    }
+  };
+
+  // Warm all 3 files so f3 is initially cached.
+  await refreshActiveSession(
+    { cwd, activeProvider: "omp", liveSessionId: null, paneTitle: "Fix updater script output", launchSessionHint: null },
+    { activeSession: null, thread: null, hasError: false },
+    homeDir,
+    fsAdapter,
+    { forceRediscover: true, source: "manual", maxScanFiles: 10, now: 1000 }
+  );
+
+  // Now invalidate f1 so it is read during the progressive scan (not recent revalidation),
+  // and invalidate cached f3 during that progressive read of f1.
+  invalidateOmpCachePaths(fsAdapter, [f1]);
+  invalidateDuringF1 = true;
+  const res = await refreshActiveSession(
+    { cwd, activeProvider: "omp", liveSessionId: null, paneTitle: "Fix updater script output", launchSessionHint: null },
+    { activeSession: null, thread: null, hasError: false },
+    homeDir,
+    fsAdapter,
+    { forceRediscover: true, source: "manual", revalidateRecent: false, maxScanFiles: 2, now: 2000 }
+  );
+  assert.equal(res.complete, true);
+  assert.equal(res.debug.truncated, true);
+  assert.equal(res.activeSession, null);
 });
