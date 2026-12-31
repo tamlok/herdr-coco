@@ -950,7 +950,7 @@ export default class Coco extends View {
                   .tooltip("Actions")
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
                   .on_click((e, cx) => this.openHeaderMenu(e, cx))
-                  .child("⋯")
+                  .child("⋮")
               )
               .when(Boolean(overlayId), (el) =>
                 el.child(
