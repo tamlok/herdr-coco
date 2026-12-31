@@ -1,5 +1,5 @@
-import { View, div } from "gpui-kit";
-import { ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
+import { View, div, svg } from "gpui-kit";
+import { Input, InputState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 import {
   agents,
@@ -53,6 +53,13 @@ import {
 } from "./selection.js";
 import { createContextCache } from "./cache.js";
 import { createResilientReadFile } from "./fs-fallback.js";
+import {
+  findThreadMatches,
+  formatSearchCount,
+  reconcileSearchIndex,
+  stepSearchIndex,
+  withAlphaHex
+} from "./search.js";
 function isNotFoundError(err) {
   const code = err?.code;
   if (code === "ENOENT" || code === "ENOTDIR") return true;
@@ -187,6 +194,11 @@ export default class Coco extends View {
     this.activeSelection = null;
     this.copiedBubbleKey = null;
     this.copiedBubbleGen = 0;
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchResult = findThreadMatches(null, "");
+    this.searchActiveIndex = -1;
+    this.searchInput = null;
     this.instanceId = `coco-${Date.now()}-${++cocoInstanceSeq}`;
     const initialRefreshReq = shared(COCO_REFRESH_REQUEST_KEY);
     this.lastRefreshSeq = typeof initialRefreshReq?.seq === "number" ? initialRefreshReq.seq : null;
@@ -200,6 +212,19 @@ export default class Coco extends View {
 
     if (checking()) return;
 
+    this.searchInput = InputState.new({ placeholder: "Search thread…" });
+    this.searchInput.on("change", (_ev, innerCx) => {
+      if (!this.searchOpen) return;
+      const nextQuery = this.searchInput?.value?.() ?? "";
+      if (nextQuery === this.searchQuery) return;
+      this.searchQuery = nextQuery;
+      this.recomputeSearchMatches({ resetIndex: true });
+      this.scrollToActiveSearchMatch();
+      innerCx.notify();
+    });
+    this.searchInput.on("submit", (ev, innerCx) => {
+      this.stepSearch(ev?.shift ? -1 : 1, innerCx);
+    });
     activeRuntimeSleep = typeof cx?.sleep === "function" ? (ms) => cx.sleep(ms) : null;
     activeRuntimeLogger = this.logger;
     this.logger.log("init", {
@@ -229,6 +254,8 @@ export default class Coco extends View {
   async close() {
     if (this.isContextMenu) return;
     this.stopWatch();
+    this.searchInput?.release?.();
+    this.searchInput = null;
     this.logger?.log("close");
     await this.logger?.flush();
   }
@@ -367,6 +394,7 @@ export default class Coco extends View {
       this.activeSelection = null;
       this.copiedBubbleKey = null;
       this.copiedBubbleGen += 1;
+      this.clearSearchData();
       if (prevActiveFile) {
         invalidateOmpCachePaths(herdrFsAdapter, [prevActiveFile]);
       }
@@ -451,6 +479,10 @@ export default class Coco extends View {
         this.lastAgentStatus !== null &&
         ctx.agentStatus !== this.lastAgentStatus;
       const { changed: contextChanged, cacheRestored } = this.syncContext(ctx);
+      if (contextChanged) {
+        this.searchInput?.blur?.();
+        this.searchInput?.set_value?.("");
+      }
       const effectiveSource =
         statusChanged && source === "timer" && this.activeSession?.filePath ? "watch-active" : source;
       if (!ctx.cwd || !ctx.activeProvider) {
@@ -465,7 +497,9 @@ export default class Coco extends View {
           });
           return;
         }
-        const hadState = Boolean(this.activeSession || this.thread || this.error || this.loading || this.watchedDir);
+        const hadState = Boolean(
+          this.activeSession || this.thread || this.error || this.loading || this.watchedDir || this.searchOpen
+        );
         this.activeSession = null;
         this.thread = null;
         this.error = null;
@@ -477,6 +511,7 @@ export default class Coco extends View {
         this.activeSelection = null;
         this.copiedBubbleKey = null;
         this.copiedBubbleGen += 1;
+        this.resetSearchState();
         this.stopWatch();
         if (hadState || contextChanged || trigger === "button" || trigger === "init") {
           this.logger?.log("refresh.empty_context", {
@@ -602,6 +637,11 @@ export default class Coco extends View {
         this.copiedBubbleKey = null;
         this.copiedBubbleGen += 1;
       }
+      if (switchedThread) {
+        this.recomputeSearchMatches({ resetIndex: true });
+      } else if (changed && this.hasActiveSearchQuery()) {
+        this.recomputeSearchMatches({ resetIndex: false });
+      }
       this.startWatch(nextActiveSession?.watchDir || null, cx);
 
       this.logger?.log("refresh.done", {
@@ -636,8 +676,14 @@ export default class Coco extends View {
 
       if (changed) {
         const msgCount = nextThread?.messages?.length || 0;
-        if (msgCount > 0 && (wasNearBottom || switchedThread)) {
-          this.scroll.scroll_to_item(msgCount - 1);
+        if (msgCount > 0) {
+          if (this.hasActiveSearchQuery()) {
+            if (switchedThread) {
+              this.scrollToActiveSearchMatch();
+            }
+          } else if (wasNearBottom || switchedThread) {
+            this.scroll.scroll_to_item(msgCount - 1);
+          }
         }
         this.lastThreadId = nextThread?.id || null;
         cx.notify();
@@ -700,6 +746,74 @@ export default class Coco extends View {
       this.copiedBubbleKey = null;
       innerCx.notify();
     });
+  }
+
+  hasActiveSearchQuery() {
+    return this.searchOpen && this.searchQuery.trim().length > 0;
+  }
+
+  recomputeSearchMatches({ resetIndex = false } = {}) {
+    if (!this.hasActiveSearchQuery()) {
+      this.searchResult = findThreadMatches(null, "");
+      this.searchActiveIndex = -1;
+      return;
+    }
+    this.searchResult = findThreadMatches(this.thread, this.searchQuery);
+    const total = this.searchResult.matches.length;
+    this.searchActiveIndex = resetIndex
+      ? (total > 0 ? 0 : -1)
+      : reconcileSearchIndex(this.searchActiveIndex, total);
+  }
+
+  clearSearchData() {
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchResult = findThreadMatches(null, "");
+    this.searchActiveIndex = -1;
+  }
+
+  resetSearchState() {
+    this.clearSearchData();
+    this.searchInput?.blur?.();
+    this.searchInput?.set_value?.("");
+  }
+
+  scrollToActiveSearchMatch() {
+    const hit = this.searchResult.matches[this.searchActiveIndex];
+    if (!hit) return;
+    this.scroll.scroll_to_item(hit.messageIndex);
+  }
+
+  openSearch(cx) {
+    this.searchOpen = true;
+    if ((this.searchInput?.value?.() ?? "") !== this.searchQuery) {
+      this.searchInput?.set_value?.(this.searchQuery);
+    }
+    this.recomputeSearchMatches({ resetIndex: false });
+    this.searchInput?.focus?.();
+    this.scrollToActiveSearchMatch();
+    cx?.notify?.();
+  }
+
+  closeSearch(cx) {
+    this.resetSearchState();
+    cx?.notify?.();
+  }
+
+  toggleSearch(cx) {
+    if (this.searchOpen) {
+      this.closeSearch(cx);
+    } else {
+      this.openSearch(cx);
+    }
+  }
+
+  stepSearch(delta, cx) {
+    const total = this.searchResult.matches.length;
+    if (total <= 0) return;
+    this.searchActiveIndex = stepSearchIndex(this.searchActiveIndex, total, delta);
+    this.scrollToActiveSearchMatch();
+    cx?.notify?.();
   }
 
   openPopupMenu(items, e, extraProps = {}) {
@@ -842,6 +956,10 @@ export default class Coco extends View {
       this.refreshInFlight = false;
       this.loading = Boolean(ctx.cwd && ctx.activeProvider && !this.thread);
       cx.timer.after(0, (innerCx) => {
+        if (!this.searchOpen) {
+          this.searchInput?.blur?.();
+          this.searchInput?.set_value?.("");
+        }
         if (this.loadGen !== expectedGen) return;
         this.scheduleRefresh(innerCx, {
           forceScroll: !cacheRestored,
@@ -896,7 +1014,17 @@ export default class Coco extends View {
       .text_color(t.foreground)
       .child(this.renderHeader(t, ctx, overlayId, bare))
       .when(Boolean(this.error), (el) => el.child(this.renderErrorBanner(t)))
-      .child(this.renderThreadBody(t, ctx));
+      .child(
+        v_flex()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .min_w(0)
+          .when(this.searchOpen && Boolean(this.searchInput), (el) => el.pt(48))
+          .child(this.renderThreadBody(t, ctx))
+          .when(this.searchOpen && Boolean(this.searchInput), (el) => el.child(this.renderSearchOverlay(t)))
+      );
   }
 
   renderHeader(t, ctx, overlayId, bare) {
@@ -939,6 +1067,23 @@ export default class Coco extends View {
             h_flex()
               .items_center()
               .gap(4)
+              .child(
+                div()
+                  .id("coco-search")
+                  .px(6)
+                  .py(3)
+                  .rounded(4)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .when(this.searchOpen, (el) => el.bg(t.selected))
+                  .text_color(this.searchOpen ? t.accent : t.muted)
+                  .accessibility_label("Search thread")
+                  .tooltip("Search thread")
+                  .hover((s) => s.bg(this.searchOpen ? t.selected : t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.toggleSearch(cx))
+                  .child(svg("mods/coco/search.svg").size(13))
+              )
               .child(
                 div()
                   .id("coco-menu")
@@ -995,6 +1140,117 @@ export default class Coco extends View {
           .text_color(t.blocked)
           .truncate()
           .child(`Read error: ${this.error}`)
+      );
+  }
+
+  renderSearchOverlay(t) {
+    const hasQuery = this.searchQuery.trim().length > 0;
+    const total = this.searchResult.matches.length;
+    const countLabel = formatSearchCount(this.searchActiveIndex, total, hasQuery);
+    const hasMatches = total > 0;
+    return h_flex()
+      .id("coco-search-overlay")
+      .absolute()
+      .top(8)
+      .left(12)
+      .right(12)
+      .max_w(320)
+      .ml("auto")
+      .px(8)
+      .py(5)
+      .gap(6)
+      .items_center()
+      .bg(t.surface)
+      .border(1)
+      .border_color(t.border)
+      .rounded(8)
+      .shadow_md()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_key_down((e, cx) => {
+        if (e?.keystroke === "escape" || e?.key === "escape") {
+          cx.stop_propagation();
+          this.closeSearch(cx);
+        }
+      })
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .child(
+            Input.new(this.searchInput)
+              .w_full()
+              .h(24)
+              .px(6)
+              .rounded(4)
+              .bg(t.background)
+              .border(1)
+              .border_color(t.border)
+              .text_size(12)
+              .text_color(t.foreground)
+          )
+      )
+      .when(Boolean(countLabel), (el) =>
+        el.child(
+          div()
+            .flex_none()
+            .text_size(11)
+            .text_color(hasMatches ? t.muted : t.blocked)
+            .child(countLabel)
+        )
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .gap(2)
+          .child(
+            div()
+              .id("coco-search-prev")
+              .px(5)
+              .py(2)
+              .rounded(4)
+              .text_size(12)
+              .text_color(hasMatches ? t.muted : t.dim)
+              .accessibility_label("Previous match")
+              .tooltip("Previous match (Shift+Enter)")
+              .when(hasMatches, (el) =>
+                el
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.stepSearch(-1, cx))
+              )
+              .child("↑")
+          )
+          .child(
+            div()
+              .id("coco-search-next")
+              .px(5)
+              .py(2)
+              .rounded(4)
+              .text_size(12)
+              .text_color(hasMatches ? t.muted : t.dim)
+              .accessibility_label("Next match")
+              .tooltip("Next match (Enter)")
+              .when(hasMatches, (el) =>
+                el
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => this.stepSearch(1, cx))
+              )
+              .child("↓")
+          )
+          .child(
+            div()
+              .id("coco-search-close")
+              .px(5)
+              .py(2)
+              .rounded(4)
+              .text_size(12)
+              .text_color(t.muted)
+              .accessibility_label("Close search")
+              .tooltip("Close search (Esc)")
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.closeSearch(cx))
+              .child("×")
+          )
       );
   }
 
@@ -1059,6 +1315,17 @@ export default class Coco extends View {
     const viewId = buildMessageViewId(msg, idx);
     const bubbleMarkdown = formatBubbleMarkdown(msg, toolChips);
     const isCopied = this.copiedBubbleKey === viewId;
+    const searchInfo = this.hasActiveSearchQuery() ? this.searchResult.matchesByMessageIndex.get(idx) || null : null;
+    const activeHit = this.hasActiveSearchQuery() ? this.searchResult.matches[this.searchActiveIndex] || null : null;
+    const isActiveMatchMessage = Boolean(activeHit && activeHit.messageIndex === idx);
+    const matchCountInMessage = searchInfo ? searchInfo.entries.length : 0;
+    const activeMatchBadge = isActiveMatchMessage
+      ? matchCountInMessage > 1
+        ? `Match ${activeHit.localIndex + 1}/${matchCountInMessage}`
+        : "Match"
+      : matchCountInMessage > 0
+        ? `${matchCountInMessage} ${matchCountInMessage === 1 ? "match" : "matches"}`
+        : null;
     const sender = isUser
       ? "You"
       : msg.model
@@ -1072,8 +1339,8 @@ export default class Coco extends View {
       .p(10)
       .gap(6)
       .rounded(8)
-      .border(1)
-      .border_color(isUser ? t.accent : t.border)
+      .border(isActiveMatchMessage ? 2 : 1)
+      .border_color(isActiveMatchMessage ? t.accent : isUser ? t.accent : t.border)
       .bg(isUser ? t.selected : t.raised)
       .child(
         h_flex()
@@ -1091,8 +1358,27 @@ export default class Coco extends View {
               .truncate()
               .child(sender)
           )
-          .when(Boolean(timeLabel), (el) =>
-            el.child(div().text_size(10).text_color(t.dim).child(timeLabel))
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .gap(6)
+              .when(Boolean(activeMatchBadge), (el) =>
+                el.child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .text_size(10)
+                    .font_semibold()
+                    .bg(isActiveMatchMessage ? t.accent : t.surface)
+                    .text_color(isActiveMatchMessage ? t.background : t.accent)
+                    .child(activeMatchBadge)
+                )
+              )
+              .when(Boolean(timeLabel), (el) =>
+                el.child(div().text_size(10).text_color(t.dim).child(timeLabel))
+              )
           )
       )
       .when(Boolean(msg.text), (el) => {
@@ -1120,8 +1406,8 @@ export default class Coco extends View {
                 .w_full()
                 .min_w(0)
                 .whitespace_normal()
-                .child(
-                  TextView.markdown(viewId, msg.text)
+                .child((() => {
+                  const mdView = TextView.markdown(viewId, msg.text)
                     .raw_html(false)
                     .selectable(true)
                     .on_selection_change((selection) => {
@@ -1131,8 +1417,18 @@ export default class Coco extends View {
                         isMarkdown: true,
                         sourceText: msg.text
                       });
-                    })
-                )
+                    });
+                  if (searchInfo && searchInfo.textRanges.length > 0) {
+                    const passiveColor = withAlphaHex(t.accent, "33");
+                    const activeColor = withAlphaHex(t.accent, "77");
+                    for (let i = 0; i < searchInfo.textRanges.length; i += 1) {
+                      const range = searchInfo.textRanges[i];
+                      const isActiveRange = Boolean(activeHit && range.globalIndex === activeHit.globalIndex);
+                      mdView.highlight_range(range.start, range.end, isActiveRange ? activeColor : passiveColor);
+                    }
+                  }
+                  return mdView;
+                })())
         );
       })
       .when(!msg.text && toolChips.length > 0, (el) =>
@@ -1154,18 +1450,22 @@ export default class Coco extends View {
                     .flex_wrap()
                     .gap(4)
                     .children(
-                      toolChips.map((chip) =>
-                        div()
+                      toolChips.map((chip, toolIdx) => {
+                        const isToolMatched = Boolean(searchInfo?.matchedToolIndices?.has(toolIdx));
+                        const isToolActive = Boolean(
+                          isActiveMatchMessage && activeHit?.source === "tool" && activeHit.toolIndex === toolIdx
+                        );
+                        return div()
                           .px(6)
                           .py(2)
                           .rounded(4)
                           .text_size(10)
-                          .bg(t.surface)
+                          .bg(isToolActive ? t.selected : t.surface)
                           .border(1)
-                          .border_color(t.border)
-                          .text_color(t.muted)
-                          .child(chip)
-                      )
+                          .border_color(isToolActive || isToolMatched ? t.accent : t.border)
+                          .text_color(isToolActive || isToolMatched ? t.accent : t.muted)
+                          .child(chip);
+                      })
                     )
                 : div().flex_1()
             )
