@@ -62,6 +62,7 @@ import {
   stepSearchIndex,
   withAlphaHex
 } from "./search.js";
+import { computeScrollNavPlan, parseScrollNavAction } from "./scroll-nav.js";
 function isNotFoundError(err) {
   const code = err?.code;
   if (code === "ENOENT" || code === "ENOTDIR") return true;
@@ -203,6 +204,10 @@ export default class Coco extends View {
     this.searchInput = null;
     this.focusHandle = null;
     this.instanceId = `coco-${Date.now()}-${++cocoInstanceSeq}`;
+    this.searchInputFocused = false;
+    this.scrollAnchorY = null;
+    this.pendingScrollTargetTop = null;
+    this.scrollAnchorGen = 0;
     const initialRefreshReq = shared(COCO_REFRESH_REQUEST_KEY);
     this.lastRefreshSeq = typeof initialRefreshReq?.seq === "number" ? initialRefreshReq.seq : null;
     this.needsContinuation = false;
@@ -228,6 +233,12 @@ export default class Coco extends View {
     });
     this.searchInput.on("submit", (ev, innerCx) => {
       this.stepSearch(ev?.shift ? -1 : 1, innerCx);
+    });
+    this.searchInput.on("focus", () => {
+      this.searchInputFocused = true;
+    });
+    this.searchInput.on("blur", () => {
+      this.searchInputFocused = false;
     });
     cx.spawn(async (innerCx) => {
       for (;;) {
@@ -439,6 +450,7 @@ export default class Coco extends View {
       this.copiedBubbleKey = null;
       this.copiedBubbleGen += 1;
       this.clearSearchData();
+      this.clearScrollAnchor();
       if (prevActiveFile) {
         invalidateOmpCachePaths(herdrFsAdapter, [prevActiveFile]);
       }
@@ -556,6 +568,7 @@ export default class Coco extends View {
         this.copiedBubbleKey = null;
         this.copiedBubbleGen += 1;
         this.resetSearchState();
+        this.clearScrollAnchor();
         this.stopWatch();
         if (hadState || contextChanged || trigger === "button" || trigger === "init") {
           this.logger?.log("refresh.empty_context", {
@@ -680,6 +693,9 @@ export default class Coco extends View {
       if (switchedThread) {
         this.copiedBubbleKey = null;
         this.copiedBubbleGen += 1;
+      }
+      if (switchedThread) {
+        this.clearScrollAnchor();
       }
       if (switchedThread) {
         this.recomputeSearchMatches({ resetIndex: true });
@@ -846,6 +862,7 @@ export default class Coco extends View {
 
   closeSearch(cx) {
     this.resetSearchState();
+    this.focusHandle?.focus?.();
     cx?.notify?.();
   }
 
@@ -863,6 +880,38 @@ export default class Coco extends View {
     this.searchActiveIndex = stepSearchIndex(this.searchActiveIndex, total, delta);
     this.scrollToActiveSearchMatch();
     cx?.notify?.();
+  }
+
+  clearScrollAnchor() {
+    this.scrollAnchorY = null;
+    this.pendingScrollTargetTop = null;
+    this.scrollAnchorGen += 1;
+  }
+
+  handleScrollNav(action, cx) {
+    const messages = this.thread?.messages || [];
+    if (messages.length === 0) return;
+    const offsetY = this.scroll.offset().y;
+    const viewportHeight = this.scroll.viewport_size().height;
+    const contentHeight = this.scroll.content_size().height;
+    const plan = computeScrollNavPlan(action, {
+      offsetY,
+      viewportHeight,
+      contentHeight,
+      pendingTargetTop: this.pendingScrollTargetTop
+    });
+    if (!plan) return;
+    this.scrollAnchorY = plan.anchorY;
+    this.pendingScrollTargetTop = plan.targetTop;
+    const gen = ++this.scrollAnchorGen;
+    this.scroll.scroll_to_item(messages.length);
+    cx?.notify?.();
+    cx?.timer?.after(60, (innerCx) => {
+      if (this.scrollAnchorGen !== gen) return;
+      this.scrollAnchorY = null;
+      this.pendingScrollTargetTop = null;
+      innerCx.notify();
+    });
   }
 
   openPopupMenu(items, e, extraProps = {}) {
@@ -1061,16 +1110,28 @@ export default class Coco extends View {
       .size_full()
       .when(Boolean(this.focusHandle), (el) => el.track_focus(this.focusHandle))
       .on_mouse_down("left", () => {
-        if (!this.searchOpen) {
-          this.focusHandle?.focus?.();
-        }
+        this.focusHandle?.focus?.();
       })
       .on_key_down((e, innerCx) => {
         const ks = e?.keystroke;
+        if (this.searchOpen && (ks === "escape" || e?.key === "escape")) {
+          innerCx.stop_propagation();
+          this.closeSearch(innerCx);
+          return;
+        }
         const isSearchChord = ks === "ctrl-f" || (window()?.platform === "macos" && ks === "cmd-f");
         if (isSearchChord) {
           innerCx.stop_propagation();
           this.openSearch(innerCx);
+          return;
+        }
+        const navAction = parseScrollNavAction(e);
+        if (navAction) {
+          if ((navAction === "home" || navAction === "end") && this.searchInputFocused) {
+            return;
+          }
+          innerCx.stop_propagation();
+          this.handleScrollNav(navAction, innerCx);
         }
       })
       .bg(bare ? t.background : t.surface)
@@ -1346,8 +1407,22 @@ export default class Coco extends View {
       );
     }
 
+    const children = messages.map((msg, idx) => this.renderMessage(t, msg, idx, messages.length));
+    if (this.scrollAnchorY !== null) {
+      children.push(
+        div()
+          .id("coco-scroll-anchor")
+          .absolute()
+          .top(this.scrollAnchorY)
+          .left(0)
+          .w(1)
+          .h(1)
+      );
+    }
+
     return v_flex()
       .id("coco-thread-scroll")
+      .relative()
       .flex_1()
       .w_full()
       .min_w(0)
@@ -1355,9 +1430,8 @@ export default class Coco extends View {
       .overflow_x_hidden()
       .track_scroll(this.scroll)
       .on_mouse_down("right", (e, cx) => this.openThreadContextMenu(e, cx))
-      .p(12)
       .gap(10)
-      .children(messages.map((msg, idx) => this.renderMessage(t, msg, idx)));
+      .children(children);
   }
 
   renderEmpty(t, heading, detail) {
@@ -1371,7 +1445,7 @@ export default class Coco extends View {
       .child(div().text_size(12).text_color(t.dim).child(detail));
   }
 
-  renderMessage(t, msg, idx) {
+  renderMessage(t, msg, idx, totalMessages = 0) {
     const isUser = msg.role === "user";
     const timeLabel = formatTime(msg.timestamp);
     const toolChips = summarizeTools(msg.tools);
@@ -1553,8 +1627,11 @@ export default class Coco extends View {
     return h_flex()
       .w_full()
       .min_w(0)
-      .when(isUser, (el) => el.pl(20).justify_end())
-      .when(!isUser, (el) => el.pr(12).justify_start())
+      .px(12)
+      .when(idx === 0, (el) => el.pt(12))
+      .when(totalMessages > 0 && idx === totalMessages - 1, (el) => el.pb(12))
+      .when(isUser, (el) => el.pl(32).justify_end())
+      .when(!isUser, (el) => el.pr(24).justify_start())
       .child(card.flex_1().min_w(0));
   }
 }
